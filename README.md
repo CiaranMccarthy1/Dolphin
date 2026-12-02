@@ -1,6 +1,6 @@
 # Dolphin
 
-Dolphin is a native Linux GUI client for MySQL and MariaDB, built in Rust with eframe and egui. The application currently opens a placeholder workspace with a connections sidebar and a status bar.
+Dolphin is a native Linux GUI client for MySQL and MariaDB, built in Rust with eframe and egui. Its welcome screen lets you manage and test saved connections.
 
 ## Run and test
 
@@ -13,6 +13,14 @@ make check
 ```
 
 `make check` runs the same format, Clippy, test, and build commands as GitHub Actions. Set `RUST_LOG` to change the log filter, for example `RUST_LOG=dolphin=debug cargo run --locked`.
+
+## Saved connections
+
+Use **New connection** to enter a name, server, port, user, and optional default schema. **Test connection** checks the current form and displays the latency or error. Use **Edit**, **Duplicate**, or **Delete** next to a saved connection to manage it.
+
+Profiles live in `~/.config/dolphin/connections.toml` (or `$XDG_CONFIG_HOME/dolphin/connections.toml`). Passwords go to the desktop's Secret Service by default. When entering a password, you can explicitly select **Encrypted file** and choose a passphrase. Dolphin saves an age-encrypted file under `dolphin/passwords/` in your config directory. Enter its passphrase when testing a saved connection that uses this option. Leave the password field empty to retain an existing password, or select **Forget saved password** and save to clear it.
+
+The default SSL mode, `PREFERRED`, uses TLS when the server supports it. `REQUIRED` requires TLS, and `VERIFY_IDENTITY` also checks the server's certificate and hostname against the system trust store.
 
 ## Test databases
 
@@ -28,6 +36,7 @@ Both servers have seeded `departments`, `employees`, and `column_types` tables. 
 ```sh
 docker compose exec -T mysql mysql --default-character-set=utf8mb4 -udolphin -pdolphin dolphin -e 'SELECT * FROM employees;'
 docker compose exec -T mariadb mariadb --default-character-set=utf8mb4 -udolphin -pdolphin dolphin -e 'SELECT * FROM employees;'
+cargo test --locked --test mysql_connection -- --ignored
 ```
 
 `docker compose down` stops the servers and preserves their data. Seed scripts run on first initialization. Use `docker compose down -v` to delete both development volumes when you want a fresh seed.

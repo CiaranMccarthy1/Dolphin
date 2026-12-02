@@ -1,0 +1,240 @@
+use std::time::Duration;
+
+use eframe::egui;
+
+use crate::app::{Activity, App, Command, Notice, PasswordInput, PasswordStore, Profile, SslMode};
+
+pub(super) enum Dialog {
+    Edit {
+        title: &'static str,
+        profile: Profile,
+        input: PasswordInput,
+    },
+    Delete(Profile),
+}
+
+impl Dialog {
+    pub fn edit(title: &'static str, profile: Profile) -> Self {
+        let store = profile
+            .credential
+            .map(|credential| credential.store)
+            .unwrap_or_default();
+        Self::Edit {
+            title,
+            profile,
+            input: PasswordInput {
+                store,
+                ..PasswordInput::default()
+            },
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, app: &mut App) -> bool {
+        let busy = app.activity.is_some();
+        let response = egui::Modal::new(egui::Id::unique("connection_dialog")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            let mut close = false;
+            match self {
+                Self::Edit {
+                    title,
+                    profile,
+                    input,
+                } => {
+                    ui.heading(*title);
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(!busy, |ui| fields(ui, profile, input));
+                    status(ui, app);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() {
+                                app.dispatch(Command::Save(profile.clone(), input.clone()));
+                            }
+                            if ui.button("Test connection").clicked() {
+                                app.test(profile.clone(), input.clone());
+                            }
+                            close = ui.button("Cancel").clicked();
+                        });
+                    });
+                }
+                Self::Delete(profile) => {
+                    ui.heading("Delete connection?");
+                    ui.label(format!("Remove {} from saved connections?", profile.name));
+                    status(ui, app);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Delete").clicked() {
+                                app.dispatch(Command::Delete(profile.id));
+                            }
+                            close = ui.button("Cancel").clicked();
+                        });
+                    });
+                }
+            }
+            close
+        });
+        !busy && (response.inner || response.should_close())
+    }
+}
+
+pub(super) fn list(ui: &mut egui::Ui, profiles: &[Profile]) -> Option<Dialog> {
+    egui::ScrollArea::vertical()
+        .show(ui, |ui| {
+            let mut dialog = None;
+            for profile in profiles {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(
+                            profile.color[0],
+                            profile.color[1],
+                            profile.color[2],
+                        ),
+                        "●",
+                    );
+                    ui.strong(&profile.name);
+                });
+                ui.label(format!(
+                    "{} · {}:{}",
+                    profile.user, profile.host, profile.port
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Edit").clicked() {
+                        dialog = Some(Dialog::edit("Edit connection", profile.clone()));
+                    }
+                    if ui.button("Duplicate").clicked() {
+                        dialog = Some(Dialog::edit("Duplicate connection", profile.duplicate()));
+                    }
+                    if ui.button("Delete").clicked() {
+                        dialog = Some(Dialog::Delete(profile.clone()));
+                    }
+                });
+            }
+            dialog
+        })
+        .inner
+}
+
+fn fields(ui: &mut egui::Ui, profile: &mut Profile, input: &mut PasswordInput) {
+    egui::Grid::new("connection_fields")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Name");
+            ui.text_edit_singleline(&mut profile.name);
+            ui.end_row();
+
+            ui.label("Host");
+            ui.text_edit_singleline(&mut profile.host);
+            ui.end_row();
+
+            ui.label("Port");
+            ui.add(egui::DragValue::new(&mut profile.port).range(1..=u16::MAX));
+            ui.end_row();
+
+            ui.label("User");
+            ui.text_edit_singleline(&mut profile.user);
+            ui.end_row();
+
+            ui.label("Default schema");
+            ui.text_edit_singleline(&mut profile.schema);
+            ui.end_row();
+
+            ui.label("SSL mode");
+            egui::ComboBox::from_id_salt("ssl_mode")
+                .selected_text(profile.ssl_mode.as_str())
+                .show_ui(ui, |ui| {
+                    for mode in SslMode::ALL {
+                        ui.selectable_value(&mut profile.ssl_mode, mode, mode.as_str());
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Timeout (seconds)");
+            ui.add(egui::DragValue::new(&mut profile.timeout_seconds).range(1..=u32::MAX));
+            ui.end_row();
+
+            ui.label("Color tag");
+            ui.color_edit_button_srgb(&mut profile.color);
+            ui.end_row();
+
+            let saved = profile.credential.map(|credential| credential.store);
+            ui.label("Password");
+            ui.add(
+                egui::TextEdit::singleline(&mut *input.password)
+                    .password(true)
+                    .hint_text(if saved.is_some() && !input.clear {
+                        "Keep saved password"
+                    } else {
+                        "Optional"
+                    }),
+            );
+            ui.end_row();
+
+            let store = if input.password.is_empty() {
+                if saved.is_some() {
+                    ui.label("");
+                    ui.checkbox(&mut input.clear, "Forget saved password");
+                    ui.end_row();
+                }
+                saved.filter(|_| !input.clear)
+            } else {
+                ui.label("Password storage");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut input.store, PasswordStore::Keyring, "Secret Service");
+                    ui.radio_value(
+                        &mut input.store,
+                        PasswordStore::EncryptedFile,
+                        "Encrypted file",
+                    );
+                });
+                ui.end_row();
+                Some(input.store)
+            };
+
+            if store == Some(PasswordStore::EncryptedFile) {
+                ui.label("File passphrase");
+                ui.add(egui::TextEdit::singleline(&mut *input.passphrase).password(true));
+                ui.end_row();
+                if !input.password.is_empty() {
+                    ui.label("Confirm passphrase");
+                    ui.add(egui::TextEdit::singleline(&mut *input.confirmation).password(true));
+                    ui.end_row();
+                }
+            }
+        });
+}
+
+fn status(ui: &mut egui::Ui, app: &mut App) {
+    match app.activity {
+        Some(Activity::Testing(started)) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!(
+                    "Testing connection ({:.1} s)",
+                    started.elapsed().as_secs_f32()
+                ));
+                if ui.button("Cancel test").clicked() {
+                    app.cancel_test();
+                }
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        Some(Activity::Saving) => {
+            ui.label("Saving connection…");
+        }
+        Some(Activity::Deleting) => {
+            ui.label("Deleting connection…");
+        }
+        _ => show_notice(ui, app.notice.as_ref()),
+    }
+}
+
+pub(super) fn show_notice(ui: &mut egui::Ui, notice: Option<&Notice>) {
+    if let Some(notice) = notice {
+        let color = if notice.error {
+            ui.visuals().error_fg_color
+        } else {
+            ui.visuals().text_color()
+        };
+        ui.colored_label(color, &notice.text);
+    }
+}
