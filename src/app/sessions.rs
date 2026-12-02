@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::db::{CancelOutcome, Cell, Column, DbBackend, MySql, QueryEvent};
 
+use super::browser::{self, Browser, Load, Metadata};
 use super::{App, Command, EventSender, Notice, PasswordInput, Profile};
 
 pub(crate) enum SessionCommand {
@@ -16,6 +17,7 @@ pub(crate) enum SessionCommand {
         row_limit: usize,
         cancel: oneshot::Receiver<()>,
     },
+    Metadata(Load, oneshot::Receiver<()>),
     Disconnect,
 }
 
@@ -24,6 +26,7 @@ pub(super) enum SessionEvent {
     Lost(String),
     Closed,
     Query(QueryEvent),
+    Metadata(Result<Metadata, String>),
     QueryEnded { elapsed: Duration, notice: Notice },
 }
 
@@ -48,6 +51,7 @@ pub(crate) struct QueryOutput {
 
 pub(crate) struct Session {
     pub profile: Profile,
+    pub browser: Browser,
     pub status: SessionStatus,
     pub sql: String,
     pub row_limit: usize,
@@ -70,9 +74,11 @@ impl App {
             }
             session.profile = profile.clone();
             session.status = SessionStatus::Connecting;
+            session.browser.reset();
         } else {
             self.sessions.push(Session {
                 profile: profile.clone(),
+                browser: Browser::default(),
                 status: SessionStatus::Connecting,
                 sql: "SELECT 1".into(),
                 row_limit: 10_000,
@@ -97,6 +103,7 @@ impl App {
             .find(|session| session.profile.id == id)
             && session.status == SessionStatus::Connected
             && session.started.is_none()
+            && !session.browser.loading()
             && !session.sql.trim().is_empty()
         {
             let (send, cancel) = oneshot::channel();
@@ -131,6 +138,7 @@ impl App {
             .find(|session| session.profile.id == id)
         {
             session.status = SessionStatus::Closing;
+            session.browser.cancel();
             self.dispatch(Command::Session(id, SessionCommand::Disconnect));
         }
     }
@@ -163,7 +171,13 @@ impl App {
                 session.status = SessionStatus::Lost(error);
                 session.cancel = None;
                 session.started = None;
+                if session.browser.loading() {
+                    session
+                        .browser
+                        .finish(Err("Metadata is unavailable while disconnected.".into()));
+                }
             }
+            SessionEvent::Metadata(result) => session.browser.finish(result),
             SessionEvent::Query(event) => match event {
                 QueryEvent::Columns(columns) => {
                     session.output.columns = columns;
@@ -222,6 +236,27 @@ pub(super) async fn run(
                         events.session(id, SessionEvent::Lost(error)).await;
                         break;
                     }
+                    keepalive.reset();
+                }
+                Some(SessionCommand::Metadata(request, cancel)) => {
+                    let result = tokio::select! {
+                        biased;
+                        result = browser::load(&mut connection, request) => Some(result),
+                        _ = cancel => None,
+                    };
+                    let result = match result {
+                        Some(Ok(metadata)) => Ok(metadata),
+                        Some(Err(error)) if !error.connection_lost() && !matches!(error, crate::db::ConnectError::Timeout(_)) => Err(error.to_string()),
+                        result => {
+                            let message = match result {
+                                Some(Err(error)) => error.to_string(),
+                                _ => "Metadata load canceled. The connection was closed.".into(),
+                            };
+                            events.session(id, SessionEvent::Lost(message)).await;
+                            break;
+                        }
+                    };
+                    events.session(id, SessionEvent::Metadata(result)).await;
                     keepalive.reset();
                 }
                 Some(SessionCommand::Disconnect) | None => {

@@ -1,5 +1,6 @@
 //! Application state and the UI/backend message boundary.
 
+pub(crate) mod browser;
 mod sessions;
 
 use std::collections::HashMap;

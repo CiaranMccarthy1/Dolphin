@@ -1,5 +1,6 @@
 //! Native egui views.
 
+mod browser;
 mod connections;
 mod session;
 
@@ -16,6 +17,7 @@ pub struct Dolphin {
     app: App,
     dialog: Option<Dialog>,
     frames: FrameTimes,
+    browser: browser::BrowserView,
 }
 
 impl Dolphin {
@@ -24,6 +26,7 @@ impl Dolphin {
             app: App::new(cc.egui_ctx.clone(), runtime),
             dialog: None,
             frames: FrameTimes::default(),
+            browser: browser::BrowserView::default(),
         }
     }
 
@@ -69,8 +72,8 @@ impl eframe::App for Dolphin {
             }
         });
         egui::Panel::left("connections")
-            .default_size(220.0)
-            .min_size(154.0)
+            .default_size(240.0)
+            .min_size(220.0)
             .show(ui, |ui| {
                 ui.heading("Connections");
                 if ui
@@ -88,15 +91,25 @@ impl eframe::App for Dolphin {
                 }
                 if !self.app.sessions.is_empty() {
                     ui.separator();
-                    for session in &self.app.sessions {
-                        if session::sidebar(
-                            ui,
-                            session,
-                            self.app.selected == Some(session.profile.id),
-                        ) {
-                            self.app.selected = Some(session.profile.id);
+                }
+                let selected = self.app.selected;
+                let count = self.app.sessions.len();
+                let mut load = None;
+                for (index, session) in self.app.sessions.iter_mut().enumerate() {
+                    let id = session.profile.id;
+                    if session::sidebar(ui, session, selected == Some(id)) {
+                        self.app.selected = Some(id);
+                    }
+                    if selected == Some(id) {
+                        let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                        let reserve = (count - index - 1) as f32 * row_height;
+                        if let Some(request) = self.browser.show(ui, session, reserve) {
+                            load = Some((id, request));
                         }
                     }
+                }
+                if let Some((id, request)) = load {
+                    self.app.load_metadata(id, request);
                 }
             });
         egui::CentralPanel::default().show(ui, |ui| {

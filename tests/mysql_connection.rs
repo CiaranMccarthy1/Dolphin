@@ -202,3 +202,55 @@ async fn mariadb_streams_rows_and_warnings() {
     let events = query(&mut conn, "SELECT 1/0", 1).await.unwrap();
     assert!(events.contains(&QueryEvent::Warnings(1)), "{events:?}");
 }
+
+#[tokio::test]
+#[ignore = "requires both Docker Compose database fixtures"]
+async fn catalog_maps_objects_column_flags_and_estimates() {
+    use dolphin::db::{ObjectKind, Table};
+
+    for port in [3307, 3308] {
+        let mut conn = MySql::connect(&profile(port), "dolphin").await.unwrap();
+        let catalog = conn.catalog().await.unwrap();
+        assert!(!catalog.limited);
+        let schema = &catalog.schemas["dolphin"];
+        for (name, kind) in [
+            ("employees", ObjectKind::Table),
+            ("employee_names_view", ObjectKind::View),
+            ("employee_count", ObjectKind::Routine),
+            ("employees_positive_salary", ObjectKind::Trigger),
+            ("employee_catalog_event", ObjectKind::Event),
+        ] {
+            let item = schema.iter().find(|item| item.name == name).unwrap();
+            assert_eq!(item.kind, kind, "port {port}, object {name}");
+            assert_eq!(item.estimated_rows.is_some(), kind == ObjectKind::Table);
+        }
+
+        let table = |name: &str| Table {
+            schema: "dolphin".into(),
+            name: name.into(),
+        };
+        let columns = conn.columns(&table("employees")).await.unwrap();
+        assert_eq!(columns.len(), 6);
+        assert_eq!(columns[0].name, "id");
+        assert!(columns[0].primary && columns[0].indexed && !columns[0].foreign);
+        assert!(columns[1].foreign && columns[1].indexed && !columns[1].primary);
+        assert_eq!(columns[2].name, "first_name");
+        assert_eq!(columns[2].sql_type, "varchar(80)");
+        assert!(columns[2].indexed, "non-leading composite index column");
+        assert!(!columns[4].indexed);
+
+        let columns = conn.columns(&table("employee_names_view")).await.unwrap();
+        assert_eq!(columns.len(), 3);
+        assert!(
+            columns
+                .iter()
+                .all(|c| !c.primary && !c.foreign && !c.indexed)
+        );
+        assert!(
+            conn.columns(&table("employees' OR 1=1 -- "))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

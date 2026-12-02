@@ -19,7 +19,9 @@ pub(super) fn sidebar(ui: &mut egui::Ui, session: &Session, selected: bool) -> b
         SessionStatus::Closing => (egui::Color32::GRAY, "Disconnecting"),
     };
     ui.horizontal(|ui| {
-        ui.colored_label(color, "●").on_hover_text(label);
+        let (dot, response) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot.center(), 3.0, color);
+        response.on_hover_text(label);
         ui.selectable_label(selected, &session.profile.name)
             .on_hover_text(label)
             .clicked()
@@ -75,7 +77,9 @@ pub(super) fn panel(ui: &mut egui::Ui, session: &mut Session, saved: bool) -> Op
             .desired_width(f32::INFINITY),
     );
     ui.horizontal_wrapped(|ui| {
-        let ready = session.status == SessionStatus::Connected && session.started.is_none();
+        let ready = session.status == SessionStatus::Connected
+            && session.started.is_none()
+            && !session.browser.loading();
         if ui
             .add_enabled(
                 ready && !session.sql.trim().is_empty(),

@@ -1,3 +1,5 @@
+mod catalog;
+
 use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
 
@@ -11,7 +13,7 @@ use url::{Host, Url};
 
 use crate::storage::{Profile, SslMode};
 
-use super::{CancelOutcome, Cell, Column, DbBackend, QueryEvent};
+use super::{CancelOutcome, Catalog, Cell, Column, DbBackend, QueryEvent, Table, TableColumn};
 
 pub struct MySql {
     conn: Conn,
@@ -88,6 +90,14 @@ impl DbBackend for MySql {
 
     async fn ping(&mut self) -> Result<(), ConnectError> {
         with_timeout(self.timeout_seconds, self.conn.ping()).await
+    }
+
+    async fn catalog(&mut self) -> Result<Catalog, ConnectError> {
+        self.load_catalog().await
+    }
+
+    async fn columns(&mut self, table: &Table) -> Result<Vec<TableColumn>, ConnectError> {
+        self.load_columns(table).await
     }
 
     fn cancel(

@@ -1,5 +1,6 @@
 //! Database backend interface and implementations.
 
+mod catalog;
 mod mysql;
 
 use std::future::Future;
@@ -9,6 +10,7 @@ use futures_util::Stream;
 
 use crate::storage::Profile;
 
+pub use catalog::{Catalog, Object, ObjectKind, Table, TableColumn};
 pub use mysql::{ConnectError, MySql};
 
 pub trait DbBackend: Sized + Send {
@@ -33,6 +35,13 @@ pub trait DbBackend: Sized + Send {
             Ok(started.elapsed())
         }
     }
+
+    fn catalog(&mut self) -> impl Future<Output = Result<Catalog, Self::ConnectionError>> + Send;
+
+    fn columns(
+        &mut self,
+        table: &Table,
+    ) -> impl Future<Output = Result<Vec<TableColumn>, Self::ConnectionError>> + Send;
 
     fn execute<'a>(
         &'a mut self,

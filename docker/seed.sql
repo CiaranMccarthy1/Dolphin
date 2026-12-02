@@ -85,3 +85,11 @@ INSERT INTO column_types VALUES (
     ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(0 0,1 1))')
 );
 INSERT INTO column_types (id) VALUES (2);
+
+CREATE INDEX employee_names ON employees (last_name, first_name);
+CREATE VIEW employee_names_view AS SELECT id, first_name, last_name FROM employees;
+CREATE PROCEDURE employee_count() SELECT COUNT(*) FROM employees;
+CREATE TRIGGER employees_positive_salary BEFORE INSERT ON employees
+    FOR EACH ROW SET NEW.salary = ABS(NEW.salary);
+CREATE EVENT employee_catalog_event ON SCHEDULE EVERY 1 DAY DISABLE
+    DO SET @employee_catalog_event = 1;

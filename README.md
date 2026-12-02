@@ -55,3 +55,15 @@ cargo test --locked --test mysql_connection -- --ignored
 | `app` | Application state and command/event types |
 | `db` | Database backend trait |
 | `storage` | Persistence boundary |
+
+## Browse a schema
+
+Open a saved connection, expand **Schemas** in the sidebar, then expand a schema
+and an object group. The filter matches schema and object names as you type
+without querying the server. Expand a table or view to fetch its columns.
+Table row counts are estimates supplied by the server. **Refresh** reloads the
+catalog and clears the column cache for that session.
+
+Set `RUST_LOG=dolphin::catalog=debug` to see catalog and column fetches. The
+Compose seed includes a view, routine, trigger, and disabled event for testing
+the browser. Existing fixture volumes retain their original seed.
