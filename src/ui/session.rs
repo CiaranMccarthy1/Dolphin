@@ -1,5 +1,6 @@
 use eframe::egui;
 
+use crate::app::export::ExportFormat;
 use crate::app::results::{CopySelection, MAX_ROWS, Sort};
 use crate::app::{Session, SessionStatus};
 
@@ -12,6 +13,7 @@ pub(super) enum Action {
     Advance(bool),
     Sort(usize, Sort),
     Copy(usize, CopySelection),
+    Export(usize, Vec<usize>, ExportFormat),
 }
 
 pub(super) fn sidebar(ui: &mut egui::Ui, session: &Session, selected: bool) -> bool {
@@ -37,6 +39,7 @@ pub(super) fn panel(
     session: &mut Session,
     tab: uuid::Uuid,
     saved: bool,
+    export_pending: bool,
 ) -> (Option<Action>, GridFrame) {
     let mut action = None;
     ui.horizontal(|ui| {
@@ -103,7 +106,7 @@ pub(super) fn panel(
         }
     });
     if session.output_tab == Some(tab) {
-        let (grid_action, frame) = results::panel(ui, session);
+        let (grid_action, frame) = results::panel(ui, session, export_pending);
         (action.or(grid_action), frame)
     } else {
         (action, GridFrame::default())

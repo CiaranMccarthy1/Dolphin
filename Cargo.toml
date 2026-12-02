@@ -8,6 +8,8 @@ license = "MIT"
 age = { version = "0.13", default-features = false }
 anyhow = "1"
 async-stream = "0.3"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+csv = "1"
 directories = "6"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false }
@@ -15,9 +17,10 @@ futures-util = "0.3"
 keyring = "4"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 percent-encoding = "2"
+rfd = "0.18"
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

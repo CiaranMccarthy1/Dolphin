@@ -79,12 +79,13 @@ pub(crate) fn token(
     }
 }
 
-pub(crate) struct Statement {
+pub(crate) struct Statement<'a> {
+    delimiter: &'a str,
     pub sql: Range<usize>,
     end: usize,
 }
 
-fn scan<'a>(sql: &'a str, mut delimiter: &'a str) -> (Vec<Statement>, &'a str) {
+fn scan<'a>(sql: &'a str, mut delimiter: &'a str) -> (Vec<Statement<'a>>, &'a str) {
     let bytes = sql.as_bytes();
     let mut statements = Vec::new();
     let mut at = 0;
@@ -115,6 +116,7 @@ fn scan<'a>(sql: &'a str, mut delimiter: &'a str) -> (Vec<Statement>, &'a str) {
             let end = at + delimiter.len();
             if code {
                 statements.push(Statement {
+                    delimiter,
                     sql: start..at,
                     end,
                 });
@@ -144,6 +146,7 @@ fn scan<'a>(sql: &'a str, mut delimiter: &'a str) -> (Vec<Statement>, &'a str) {
     }
     if code {
         statements.push(Statement {
+            delimiter,
             sql: start..bytes.len(),
             end: bytes.len(),
         });
@@ -151,29 +154,32 @@ fn scan<'a>(sql: &'a str, mut delimiter: &'a str) -> (Vec<Statement>, &'a str) {
     (statements, delimiter)
 }
 
-pub(crate) fn statements(sql: &str) -> Vec<Statement> {
+fn statements(sql: &str) -> Vec<Statement<'_>> {
     scan(sql, ";").0
 }
 
-pub(crate) fn at_cursor(sql: &str, cursor: usize) -> Option<&str> {
+pub(super) fn at_cursor(sql: &str, cursor: usize) -> Option<(&str, &str)> {
     let statements = statements(sql);
     let at = statements.partition_point(|statement| statement.end <= cursor);
     let statement = statements.get(at).or_else(|| statements.last())?;
-    Some(sql[statement.sql.clone()].trim())
+    Some((sql[statement.sql.clone()].trim(), statement.delimiter))
 }
 
-pub(crate) fn selected(sql: &str, range: Range<usize>) -> Vec<String> {
+pub(super) fn selected(sql: &str, range: Range<usize>) -> (Vec<String>, &str) {
     let delimiter = if range.start == 0 {
         ";"
     } else {
         scan(&sql[..range.start], ";").1
     };
     let text = &sql[range];
-    scan(text, delimiter)
-        .0
-        .into_iter()
-        .map(|statement| text[statement.sql].trim().to_owned())
-        .collect()
+    (
+        scan(text, delimiter)
+            .0
+            .into_iter()
+            .map(|statement| text[statement.sql].trim().to_owned())
+            .collect(),
+        delimiter,
+    )
 }
 
 pub(crate) fn char_byte(text: &str, index: usize) -> usize {
@@ -343,14 +349,23 @@ mod tests {
     #[test]
     fn selects_statements_and_inherits_the_delimiter() {
         let text = "SELECT 'é';\nSELECT 2;\n";
-        assert_eq!(at_cursor(text, 0), Some("SELECT 'é'"));
-        assert_eq!(at_cursor(text, text.find(';').unwrap()), Some("SELECT 'é'"));
-        assert_eq!(at_cursor(text, text.find('2').unwrap()), Some("SELECT 2"));
-        assert_eq!(at_cursor(text, text.len()), Some("SELECT 2"));
+        assert_eq!(at_cursor(text, 0), Some(("SELECT 'é'", ";")));
+        assert_eq!(
+            at_cursor(text, text.find(';').unwrap()),
+            Some(("SELECT 'é'", ";"))
+        );
+        assert_eq!(
+            at_cursor(text, text.find('2').unwrap()),
+            Some(("SELECT 2", ";"))
+        );
+        assert_eq!(at_cursor(text, text.len()), Some(("SELECT 2", ";")));
         assert_eq!(char_byte("é🐬x", 2), 6);
         let text = "DELIMITER $$\nSELECT 1$$ SELECT 2$$";
         let start = text.find("SELECT 1").unwrap();
-        assert_eq!(selected(text, start..text.len()), ["SELECT 1", "SELECT 2"]);
+        assert_eq!(
+            selected(text, start..text.len()).0,
+            ["SELECT 1", "SELECT 2"]
+        );
     }
 
     #[test]

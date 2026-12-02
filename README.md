@@ -132,3 +132,33 @@ measurement. Set **Row limit** to 100000 and run
 `SELECT * FROM big_table`. Scroll the grid in each case and pause to emit the
 timing sample. The scrollbar reached rows 81,971 and 409,471 with the header
 staying visible. Frame intervals include display scheduling and rendering.
+
+## History, snippets, and export
+
+Open **Query history** in the sidebar to search by SQL, connection, schema, or
+outcome. **Open in editor** restores the SQL and its connection and schema in
+a new tab. The **History limit** setting keeps the newest 200 entries by default,
+with a maximum of 1,000 entries or 16 MiB. An entry with SQL too large for this
+budget retains its execution details. The row count includes loaded result rows
+and rows affected by writes.
+
+Open **Saved snippets** to create, edit, or open reusable SQL. A new snippet starts
+with the active editor text. Assign it a name and optional folder. History and
+snippets are stored in owner-only files under `$XDG_STATE_HOME/dolphin`
+(`~/.local/state/dolphin` by default), including the SQL text.
+
+Choose **Export** on a result tab, select a format, and pick a destination in
+the native save dialog. Export uses the currently loaded rows in their displayed
+sort and column order. For the 500,000-row fixture, set **Row limit** to 500000
+before running `SELECT * FROM big_table`. The file is published after the
+export completes. On Linux the save dialog uses the XDG Desktop Portal or its
+Zenity fallback. [Native dialog dependencies](https://docs.rs/rfd/0.18.0/rfd/#linux--bsd-backends)
+
+- CSV and TSV include a header. `\N` represents NULL, and a leading backslash in a non-NULL value is doubled.
+- JSON uses a column-name array and a row array, so duplicate column aliases are preserved. Decimal values are strings to retain their precision. Binary values are hexadecimal strings.
+- SQL export generates MySQL and MariaDB INSERT statements for the table name entered in the menu. Create the target table first, use unique column aliases, and import with a UTF-8 client connection.
+
+The release build exported all 500,000 fixture rows to a 13,919,821-byte CSV on
+X11. Process RSS rose from 189.9 MiB with the result loaded to a sampled peak
+of 191.2 MiB during export. With disk sync deliberately delayed, the history
+window opened while the export was still in progress.

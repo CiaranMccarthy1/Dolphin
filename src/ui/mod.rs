@@ -3,6 +3,7 @@
 mod browser;
 mod connections;
 mod editor;
+mod library;
 mod results;
 mod session;
 
@@ -24,6 +25,7 @@ pub struct Dolphin {
     grid_scroll: Option<(usize, Instant)>,
     browser: browser::BrowserView,
     editor_view: editor::EditorView,
+    library_view: library::LibraryView,
     welcome: bool,
 }
 
@@ -42,6 +44,7 @@ impl Dolphin {
             grid_scroll: None,
             browser: browser::BrowserView::default(),
             editor_view: editor::EditorView::default(),
+            library_view: library::LibraryView::default(),
             welcome: false,
         }
     }
@@ -68,7 +71,7 @@ impl Dolphin {
 }
 
 impl eframe::App for Dolphin {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let frame_start =
             tracing::enabled!(target: "dolphin::frames", tracing::Level::DEBUG).then(Instant::now);
         let grid_start = tracing::enabled!(target: "dolphin::grid_frames", tracing::Level::DEBUG)
@@ -85,11 +88,30 @@ impl eframe::App for Dolphin {
                 .iter()
                 .filter(|session| session.status == SessionStatus::Connected)
                 .count();
-            if connected == 0 {
-                ui.label("Disconnected");
-            } else {
-                ui.label(format!("{connected} connected"));
-            }
+            ui.horizontal(|ui| {
+                if connected == 0 {
+                    ui.label("Disconnected");
+                } else {
+                    ui.label(format!("{connected} connected"));
+                }
+                if self.app.export_pending {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label("Export in progress");
+                }
+                if let Some(notice) = &self.app.export_notice {
+                    ui.separator();
+                    let color = if notice.error {
+                        ui.visuals().error_fg_color
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&notice.text).color(color)).truncate(),
+                    )
+                    .on_hover_text(&notice.text);
+                }
+            });
         });
         egui::Panel::left("connections")
             .default_size(240.0)
@@ -118,6 +140,12 @@ impl eframe::App for Dolphin {
                     if let Some(id) = self.app.editor.active {
                         self.app.select_tab(id);
                     }
+                }
+                if ui.button("Query history").clicked() {
+                    self.library_view.open(library::Page::History);
+                }
+                if ui.button("Saved snippets").clicked() {
+                    self.library_view.open(library::Page::Snippets);
                 }
                 if !self.app.sessions.is_empty() {
                     ui.separator();
@@ -151,7 +179,7 @@ impl eframe::App for Dolphin {
                 show_notice(ui, self.app.notice.as_ref());
             }
             if !self.welcome {
-                self.editor_panel(ui);
+                self.editor_panel(ui, frame);
                 if self.app.editor.active.is_some() {
                     return;
                 }
@@ -177,6 +205,10 @@ impl eframe::App for Dolphin {
         {
             self.dialog = None;
             self.app.notice = None;
+        }
+
+        if self.library_view.show(ui.ctx(), &mut self.app) {
+            self.welcome = false;
         }
 
         let running = self

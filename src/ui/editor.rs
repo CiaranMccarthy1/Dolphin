@@ -48,7 +48,7 @@ impl Dolphin {
         }
     }
 
-    pub(super) fn editor_panel(&mut self, ui: &mut Ui) {
+    pub(super) fn editor_panel(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         if let Some(error) = self.app.clipboard_notice {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -166,7 +166,8 @@ impl Dolphin {
         changed |= edited;
         if let Some(session) = session {
             ui.separator();
-            let (request, frame) = session::panel(ui, session, id, name.is_some());
+            let (request, frame) =
+                session::panel(ui, session, id, name.is_some(), self.app.export_pending);
             self.grid_frame = frame;
             action = request.map(|action| (session.profile.id, action));
         }
@@ -189,6 +190,13 @@ impl Dolphin {
                 session::Action::Copy(set, selection) => {
                     self.app.copy_rows(profile, set, selection)
                 }
+                session::Action::Export(set, columns, format) => self.app.export(
+                    profile,
+                    set,
+                    columns,
+                    format,
+                    rfd::FileDialog::new().set_parent(frame),
+                ),
                 session::Action::Reconnect => {
                     connect = self.app.profiles.iter().find(|p| p.id == profile).cloned();
                 }

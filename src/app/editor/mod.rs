@@ -16,14 +16,25 @@ pub(crate) enum Run {
 }
 
 impl Run {
-    pub(super) fn split(self, text: &str) -> Vec<String> {
-        match self {
-            Self::Statement(at) => sql::at_cursor(text, at)
-                .map(str::to_owned)
-                .into_iter()
-                .collect(),
-            Self::Selection(range) => sql::selected(text, range),
-        }
+    pub(super) fn prepare(self, text: &str) -> (Vec<String>, String) {
+        let (statements, source, delimiter) = match self {
+            Self::Statement(at) => {
+                let Some((statement, delimiter)) = sql::at_cursor(text, at) else {
+                    return (Vec::new(), String::new());
+                };
+                (vec![statement.to_owned()], statement, delimiter)
+            }
+            Self::Selection(range) => {
+                let (statements, delimiter) = sql::selected(text, range.clone());
+                (statements, &text[range], delimiter)
+            }
+        };
+        let source = if delimiter == ";" {
+            source.to_owned()
+        } else {
+            format!("DELIMITER {delimiter}\n{source}")
+        };
+        (statements, source)
     }
 }
 
@@ -51,6 +62,24 @@ impl App {
         self.editor.active = Some(tab.id);
         self.editor.tabs.push(tab);
         self.editor_changed();
+    }
+
+    pub(super) fn open_draft(
+        &mut self,
+        title: String,
+        text: String,
+        profile: Option<Uuid>,
+        schema: String,
+    ) {
+        let id = Uuid::new_v4();
+        self.editor.tabs.push(Draft {
+            id,
+            title,
+            text,
+            profile,
+            schema,
+        });
+        self.select_tab(id);
     }
 
     pub fn select_tab(&mut self, id: Uuid) {
@@ -104,5 +133,32 @@ impl App {
                 self.editor.clone(),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_replays_only_the_selected_sql_with_its_delimiter() {
+        let text = "SELECT 0;\nDELIMITER $$\nCREATE PROCEDURE example() BEGIN SELECT 1; SELECT 2; END$$\nCALL example()$$\nDELIMITER ;\nSELECT 3;";
+        let first = text.find("CREATE PROCEDURE").unwrap();
+        let second = text.find("CALL").unwrap();
+        let (statements, captured) = Run::Statement(first).prepare(text);
+        assert_eq!(statements.len(), 1);
+        assert!(captured.starts_with("DELIMITER $$"));
+        assert_eq!(
+            Run::Selection(0..captured.len()).prepare(&captured).0,
+            statements
+        );
+
+        let (statements, captured) = Run::Selection(first..second).prepare(text);
+        assert_eq!(statements.len(), 1);
+        assert!(!captured.contains("CALL"));
+        assert_eq!(
+            Run::Selection(0..captured.len()).prepare(&captured).0,
+            statements
+        );
     }
 }

@@ -2,7 +2,10 @@ use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
-use tokio::sync::{mpsc::UnboundedReceiver, oneshot, watch};
+use tokio::sync::{
+    mpsc::{UnboundedReceiver, UnboundedSender},
+    oneshot, watch,
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -10,6 +13,7 @@ use crate::db::{CancelOutcome, DbBackend, MySql, PageLimit, QueryEvent};
 
 use super::browser::{self, Browser, Load, Metadata};
 use super::editor::Run;
+use super::library::{HistoryEntry, Outcome};
 use super::results::{MAX_ROWS, QueryOutput};
 use super::{App, Command, EventSender, Notice, PasswordInput, Profile};
 
@@ -238,6 +242,7 @@ pub(super) async fn run(
     password: Zeroizing<String>,
     mut commands: UnboundedReceiver<SessionCommand>,
     events: EventSender,
+    history: UnboundedSender<HistoryEntry>,
 ) {
     let id = profile.id;
     let connect = tokio::select! {
@@ -265,8 +270,37 @@ pub(super) async fn run(
         tokio::select! {
             command = commands.recv() => match command {
                 Some(SessionCommand::Execute { text, run, schema, pages, cancel }) => {
-                    let script = Script { statements: run.split(&text), schema, pages };
-                    if let Some(error) = execute(id, &mut connection, &events, script, cancel).await {
+                    let (statements, source) = run.prepare(&text);
+                    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    let summary = execute(id, &mut connection, &events, Script {
+                        statements: &statements,
+                        schema: &schema,
+                        pages,
+                    }, cancel).await;
+                    let Execution { elapsed, rows, notice, canceled, lost } = summary;
+                    if !statements.is_empty() {
+                        let outcome = if canceled {
+                            Outcome::Canceled(notice.text.clone())
+                        } else if notice.error {
+                            Outcome::Error(notice.text.clone())
+                        } else {
+                            Outcome::Success
+                        };
+                        let _ = history.send(HistoryEntry {
+                            id: Uuid::new_v4(),
+                            timestamp,
+                            profile: id,
+                            connection: profile.name.clone(),
+                            schema,
+                            sql: Some(source),
+                            elapsed_ms: elapsed.as_millis().try_into().unwrap_or(u64::MAX),
+                            rows,
+                            outcome,
+                        });
+                    }
+                    let lost = lost.then(|| notice.text.clone());
+                    events.session(id, SessionEvent::QueryEnded { elapsed, notice }).await;
+                    if let Some(error) = lost {
                         events.session(id, SessionEvent::Lost(error)).await;
                         break;
                     }
@@ -309,44 +343,58 @@ pub(super) async fn run(
     }
 }
 
-struct Script {
-    statements: Vec<String>,
-    schema: String,
+struct Script<'a> {
+    statements: &'a [String],
+    schema: &'a str,
     pages: watch::Sender<PageLimit>,
+}
+
+struct Execution {
+    elapsed: Duration,
+    rows: u64,
+    notice: Notice,
+    canceled: bool,
+    lost: bool,
 }
 
 async fn execute(
     id: Uuid,
     connection: &mut MySql,
     events: &EventSender,
-    script: Script,
+    script: Script<'_>,
     mut canceled: oneshot::Receiver<()>,
-) -> Option<String> {
+) -> Execution {
     let started = Instant::now();
     let mut retained = 0;
+    let mut affected: u64 = 0;
+    let mut canceled_query = false;
     let mut pages = script.pages.subscribe();
     let mut status = ("Query complete".into(), false, false);
     if script.statements.is_empty() {
         status.0 = "No SQL statement selected".into();
     } else if !script.schema.is_empty() {
         status = tokio::select! {
-            result = connection.use_schema(&script.schema) => match result {
+            result = connection.use_schema(script.schema) => match result {
                 Ok(()) => status,
                 Err(error) => {
                     let lost = error.connection_lost() || matches!(error, crate::db::ConnectError::Timeout(_));
                     (error.to_string(), true, lost)
                 }
             },
-            _ = &mut canceled => ("Query canceled while selecting the schema. The connection was closed.".into(), false, true),
+            _ = &mut canceled => {
+                canceled_query = true;
+                ("Query canceled while selecting the schema. The connection was closed.".into(), false, true)
+            },
         };
     }
 
     if !status.1 && !status.2 {
-        for sql in &script.statements {
+        for sql in script.statements {
             if !matches!(
                 canceled.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
             ) {
+                canceled_query = true;
                 status.0 = "Query canceled".into();
                 break;
             }
@@ -356,6 +404,7 @@ async fn execute(
                 while let Some(event) = result.try_next().await? {
                     match event {
                         QueryEvent::Rows(ref rows) => retained += rows.len(),
+                        QueryEvent::AffectedRows(rows) => affected = affected.saturating_add(rows),
                         QueryEvent::Elapsed(_) => continue,
                         _ => {}
                     }
@@ -370,6 +419,7 @@ async fn execute(
                     Err(error) => (error.to_string(), true, error.connection_lost()),
                 },
                 _ = &mut canceled => {
+                    canceled_query = true;
                     let stopped = tokio::time::timeout(Duration::from_secs(5), async {
                         let outcome = kill.await?;
                         if outcome == CancelOutcome::Disconnected {
@@ -394,15 +444,11 @@ async fn execute(
     }
 
     let (text, error, lost) = status;
-    let lost = lost.then(|| text.clone());
-    events
-        .session(
-            id,
-            SessionEvent::QueryEnded {
-                elapsed: started.elapsed(),
-                notice: Notice { text, error },
-            },
-        )
-        .await;
-    lost
+    Execution {
+        elapsed: started.elapsed(),
+        rows: affected.saturating_add(retained as u64),
+        notice: Notice { text, error },
+        canceled: canceled_query,
+        lost,
+    }
 }

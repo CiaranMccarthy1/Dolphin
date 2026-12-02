@@ -1,6 +1,7 @@
 //! Persistence for configuration, history, and secrets.
 
 mod editor;
+mod library;
 mod profile;
 mod secrets;
 
@@ -17,6 +18,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub(crate) use editor::{Draft, Workspace};
+pub(crate) use library::{HistoryEntry, HistorySnapshot, MAX_HISTORY, Outcome, Snippet};
 pub(crate) use profile::{Credential, PasswordInput, PasswordStore};
 pub use profile::{Profile, SslMode};
 
@@ -180,7 +182,7 @@ impl Storage {
     }
 }
 
-fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let parent = path.parent().context("Missing destination directory")?;
     let mut temporary = NamedTempFile::new_in(parent)?;
     write(temporary.as_file_mut())?;

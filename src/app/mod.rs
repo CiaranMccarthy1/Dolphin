@@ -2,6 +2,8 @@
 
 pub(crate) mod browser;
 pub(crate) mod editor;
+pub(crate) mod export;
+pub(crate) mod library;
 pub(crate) mod results;
 mod sessions;
 
@@ -24,6 +26,9 @@ use sessions::{SessionCommand, SessionEvent};
 
 pub(crate) enum Command {
     SaveEditor(u64, Workspace),
+    HistoryLimit(usize),
+    ChangeSnippet(library::SnippetChange),
+    Export(export::Export),
     SortResult(results::SortRequest),
     CopyRows(results::CopyRows),
     Save(Profile, PasswordInput),
@@ -41,6 +46,9 @@ pub(crate) enum Command {
 }
 
 enum Event {
+    History(Result<library::HistorySnapshot>),
+    Snippets(Result<Vec<library::Snippet>>),
+    Exported(Result<Option<export::Exported>>),
     Sorted(results::Sorted),
     Copied(Result<String, &'static str>),
     EditorLoaded(Result<Workspace>),
@@ -72,6 +80,13 @@ pub(crate) struct App {
     pub activity: Option<Activity>,
     pub notice: Option<Notice>,
     pub ready: bool,
+    pub history: Option<library::HistorySnapshot>,
+    pub snippets: Option<Vec<library::Snippet>>,
+    pub history_notice: Option<String>,
+    pub snippet_notice: Option<String>,
+    pub snippet_pending: bool,
+    pub export_pending: bool,
+    pub export_notice: Option<Notice>,
     pub clipboard_notice: Option<&'static str>,
     pub sessions: Vec<Session>,
     pub selected: Option<Uuid>,
@@ -100,6 +115,13 @@ impl App {
             activity: Some(Activity::Loading),
             notice: None,
             ready: false,
+            history: None,
+            snippets: None,
+            history_notice: None,
+            snippet_notice: None,
+            snippet_pending: false,
+            export_pending: false,
+            export_notice: None,
             clipboard_notice: None,
             sessions: Vec::new(),
             selected: None,
@@ -135,7 +157,10 @@ impl App {
             | Command::FrameTimes { .. }
             | Command::SaveEditor(..)
             | Command::SortResult(..)
-            | Command::CopyRows(..) => {
+            | Command::CopyRows(..)
+            | Command::HistoryLimit(..)
+            | Command::ChangeSnippet(..)
+            | Command::Export(..) => {
                 if self.commands.send(command).is_err() {
                     self.worker_stopped();
                 }
@@ -167,6 +192,41 @@ impl App {
         let mut close_dialog = false;
         for _ in 0..16 {
             match self.events.try_recv() {
+                Ok(Event::History(result)) => match result {
+                    Ok(snapshot) => {
+                        self.history = Some(snapshot);
+                        self.history_notice = None;
+                    }
+                    Err(error) => self.history_notice = Some(format!("{error:#}")),
+                },
+                Ok(Event::Snippets(result)) => {
+                    self.snippet_pending = false;
+                    match result {
+                        Ok(snippets) => {
+                            self.snippets = Some(snippets);
+                            self.snippet_notice = None;
+                        }
+                        Err(error) => self.snippet_notice = Some(format!("{error:#}")),
+                    }
+                }
+                Ok(Event::Exported(result)) => {
+                    self.export_pending = false;
+                    self.export_notice = match result {
+                        Ok(Some(exported)) => Some(Notice {
+                            text: format!(
+                                "Exported {} rows to {}",
+                                exported.rows,
+                                exported.path.display()
+                            ),
+                            error: false,
+                        }),
+                        Ok(None) => None,
+                        Err(error) => Some(Notice {
+                            text: format!("{error:#}"),
+                            error: true,
+                        }),
+                    };
+                }
                 Ok(Event::Sorted(sorted)) => self.apply_sort(sorted),
                 Ok(Event::Copied(result)) => match result {
                     Ok(text) => {
@@ -243,7 +303,10 @@ impl App {
             | Event::EditorLoaded(..)
             | Event::EditorSaved(..)
             | Event::Sorted(..)
-            | Event::Copied(..) => return false,
+            | Event::Copied(..)
+            | Event::History(..)
+            | Event::Snippets(..)
+            | Event::Exported(..) => return false,
         };
         self.notice = Some(Notice {
             text: format!("{error:#}"),
@@ -296,10 +359,94 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
             storage.load_editor()
         })))
         .await;
+    let mut history = match tokio::task::block_in_place(|| storage.history()) {
+        Ok(history) => {
+            events.send(Event::History(Ok(history.snapshot()))).await;
+            Some(history)
+        }
+        Err(error) => {
+            events.send(Event::History(Err(error))).await;
+            None
+        }
+    };
+    let mut snippets = match tokio::task::block_in_place(|| storage.load_snippets()) {
+        Ok(snippets) => {
+            events.send(Event::Snippets(Ok(snippets.clone()))).await;
+            Some(snippets)
+        }
+        Err(error) => {
+            events.send(Event::Snippets(Err(error))).await;
+            None
+        }
+    };
+    let (history_tx, mut history_rx) = mpsc::unbounded_channel();
     let mut sessions = HashMap::<Uuid, UnboundedSender<SessionCommand>>::new();
 
-    while let Some(command) = commands.recv().await {
+    loop {
+        let command = tokio::select! {
+            biased;
+            Some(entry) = history_rx.recv() => {
+                if let Some(store) = &mut history {
+                    let result = tokio::task::block_in_place(|| store.record(entry)).map(|()| store.snapshot());
+                    events.send(Event::History(result)).await;
+                }
+                continue;
+            }
+            command = commands.recv() => {
+                let Some(command) = command else { break };
+                command
+            }
+        };
         let event = match command {
+            Command::HistoryLimit(limit) => {
+                let Some(store) = &mut history else { continue };
+                Event::History(
+                    tokio::task::block_in_place(|| store.set_limit(limit))
+                        .map(|()| store.snapshot()),
+                )
+            }
+            Command::ChangeSnippet(change) => {
+                let Some(current) = &mut snippets else {
+                    continue;
+                };
+                let mut next = current.clone();
+                match change {
+                    library::SnippetChange::Save(mut snippet) => {
+                        snippet.name = snippet.name.trim().to_owned();
+                        snippet.folder = snippet.folder.trim().to_owned();
+                        if snippet.name.is_empty() || snippet.sql.trim().is_empty() {
+                            events
+                                .send(Event::Snippets(Err(anyhow::anyhow!(
+                                    "A snippet needs a name and SQL"
+                                ))))
+                                .await;
+                            continue;
+                        }
+                        if let Some(saved) = next.iter_mut().find(|saved| saved.id == snippet.id) {
+                            *saved = snippet;
+                        } else {
+                            next.push(snippet);
+                        }
+                    }
+                    library::SnippetChange::Delete(id) => next.retain(|snippet| snippet.id != id),
+                }
+                let result = tokio::task::block_in_place(|| storage.save_snippets(&next));
+                Event::Snippets(result.map(|()| {
+                    *current = next;
+                    current.clone()
+                }))
+            }
+            Command::Export(job) => {
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || job.run())
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result);
+                    events.send(Event::Exported(result)).await;
+                });
+                continue;
+            }
             Command::SortResult(request) => {
                 let events = events.clone();
                 tokio::spawn(async move {
@@ -352,7 +499,13 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
                     Ok(password) => {
                         let (requests, queue) = mpsc::unbounded_channel();
                         sessions.insert(id, requests);
-                        tokio::spawn(sessions::run(profile, password, queue, events.clone()));
+                        tokio::spawn(sessions::run(
+                            profile,
+                            password,
+                            queue,
+                            events.clone(),
+                            history_tx.clone(),
+                        ));
                     }
                     Err(error) => {
                         events
