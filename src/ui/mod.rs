@@ -3,6 +3,7 @@
 mod browser;
 mod connections;
 mod editor;
+mod inspector;
 mod library;
 mod results;
 mod session;
@@ -25,6 +26,7 @@ pub struct Dolphin {
     grid_scroll: Option<(usize, Instant)>,
     browser: browser::BrowserView,
     editor_view: editor::EditorView,
+    ddl_layout: editor::layout::Layout,
     library_view: library::LibraryView,
     welcome: bool,
 }
@@ -44,6 +46,7 @@ impl Dolphin {
             grid_scroll: None,
             browser: browser::BrowserView::default(),
             editor_view: editor::EditorView::default(),
+            ddl_layout: editor::layout::Layout::default(),
             library_view: library::LibraryView::default(),
             welcome: false,
         }
@@ -51,6 +54,10 @@ impl Dolphin {
 
     fn connect(&mut self, profile: Profile) {
         self.open_workspace(profile.id);
+        self.connect_profile(profile);
+    }
+
+    fn connect_profile(&mut self, profile: Profile) {
         if let Some(session) = self
             .app
             .sessions
@@ -137,6 +144,7 @@ impl eframe::App for Dolphin {
                 }
                 if ui.button("SQL editor").clicked() {
                     self.welcome = false;
+                    self.app.active_inspector = None;
                     if let Some(id) = self.app.editor.active {
                         self.app.select_tab(id);
                     }
@@ -171,7 +179,13 @@ impl eframe::App for Dolphin {
                     self.open_workspace(id);
                 }
                 if let Some((id, request)) = load {
-                    self.app.load_metadata(id, request);
+                    match request {
+                        browser::Action::Load(request) => self.app.load_metadata(id, request),
+                        browser::Action::Inspect(table, rows) => {
+                            self.welcome = false;
+                            self.app.open_inspector(id, table, rows);
+                        }
+                    }
                 }
             });
         egui::CentralPanel::default().show(ui, |ui| {
@@ -179,6 +193,11 @@ impl eframe::App for Dolphin {
                 show_notice(ui, self.app.notice.as_ref());
             }
             if !self.welcome {
+                self.inspector_tabs(ui);
+                if let Some(id) = self.app.active_inspector {
+                    self.inspector_panel(ui, id);
+                    return;
+                }
                 self.editor_panel(ui, frame);
                 if self.app.editor.active.is_some() {
                     return;
@@ -209,6 +228,7 @@ impl eframe::App for Dolphin {
 
         if self.library_view.show(ui.ctx(), &mut self.app) {
             self.welcome = false;
+            self.app.active_inspector = None;
         }
 
         let running = self

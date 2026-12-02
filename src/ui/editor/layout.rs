@@ -7,7 +7,7 @@ use egui::{Color32, FontId, Galley, Ui};
 use crate::app::editor::sql::{self, Continuation, Token};
 
 #[derive(Default)]
-pub(super) struct Layout {
+pub(in crate::ui) struct Layout {
     theme: Option<Theme>,
     full: Option<Arc<Galley>>,
     blocks: Vec<Block>,

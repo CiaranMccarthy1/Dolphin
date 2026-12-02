@@ -13,6 +13,7 @@ use crate::db::{CancelOutcome, DbBackend, MySql, PageLimit, QueryEvent};
 
 use super::browser::{self, Browser, Load, Metadata};
 use super::editor::Run;
+use super::inspector::{self, Loading};
 use super::library::{HistoryEntry, Outcome};
 use super::results::{MAX_ROWS, QueryOutput};
 use super::{App, Command, EventSender, Notice, PasswordInput, Profile};
@@ -26,6 +27,7 @@ pub(crate) enum SessionCommand {
         cancel: oneshot::Receiver<()>,
     },
     Metadata(Load, oneshot::Receiver<()>),
+    Inspect(browser::Table, inspector::Request, oneshot::Receiver<()>),
     Disconnect,
 }
 
@@ -35,6 +37,7 @@ pub(super) enum SessionEvent {
     Closed,
     Query(QueryEvent),
     Metadata(Result<Metadata, String>),
+    Inspected(Result<inspector::Response, String>),
     QueryEnded { elapsed: Duration, notice: Notice },
 }
 
@@ -49,6 +52,7 @@ pub(crate) enum SessionStatus {
 pub(crate) struct Session {
     pub profile: Profile,
     pub browser: Browser,
+    pub inspector: Option<Loading>,
     pub status: SessionStatus,
     pub output_tab: Option<Uuid>,
     pub row_limit: usize,
@@ -57,6 +61,15 @@ pub(crate) struct Session {
     pub output: QueryOutput,
     cancel: Option<oneshot::Sender<()>>,
     pages: Option<watch::Sender<PageLimit>>,
+}
+
+impl Session {
+    pub fn idle(&self) -> bool {
+        self.status == SessionStatus::Connected
+            && self.started.is_none()
+            && !self.browser.loading()
+            && self.inspector.is_none()
+    }
 }
 
 impl App {
@@ -78,6 +91,7 @@ impl App {
             self.sessions.push(Session {
                 profile: profile.clone(),
                 browser: Browser::default(),
+                inspector: None,
                 status: SessionStatus::Connecting,
                 output_tab: None,
                 row_limit: 10_000,
@@ -104,9 +118,7 @@ impl App {
                 .sessions
                 .iter_mut()
                 .find(|session| session.profile.id == id)
-            && session.status == SessionStatus::Connected
-            && session.started.is_none()
-            && !session.browser.loading()
+            && session.idle()
             && !tab.text.trim().is_empty()
         {
             let (send, cancel) = oneshot::channel();
@@ -159,7 +171,10 @@ impl App {
             .sessions
             .iter_mut()
             .find(|session| session.profile.id == id)
-            && let Some(cancel) = session.cancel.take()
+            && let Some(cancel) = session
+                .cancel
+                .take()
+                .or_else(|| session.inspector.as_mut()?.cancel.take())
         {
             let _ = cancel.send(());
         }
@@ -203,6 +218,11 @@ impl App {
                 session.status = SessionStatus::Connected
             }
             SessionEvent::Lost(error) if session.status != SessionStatus::Closing => {
+                if let Some(loading) = session.inspector.take()
+                    && let Some(tab) = self.inspectors.iter_mut().find(|tab| tab.id == loading.tab)
+                {
+                    tab.finish(loading.data, Err(error.clone()));
+                }
                 session.status = SessionStatus::Lost(error);
                 session.cancel = None;
                 session.started = None;
@@ -215,6 +235,13 @@ impl App {
                 }
             }
             SessionEvent::Metadata(result) => session.browser.finish(result),
+            SessionEvent::Inspected(result) => {
+                if let Some(loading) = session.inspector.take()
+                    && let Some(tab) = self.inspectors.iter_mut().find(|tab| tab.id == loading.tab)
+                {
+                    tab.finish(loading.data, result);
+                }
+            }
             SessionEvent::Query(event) => {
                 if matches!(event, QueryEvent::Limited(_)) {
                     session.paused = session
@@ -325,6 +352,29 @@ pub(super) async fn run(
                         }
                     };
                     events.session(id, SessionEvent::Metadata(result)).await;
+                    keepalive.reset();
+                }
+                Some(SessionCommand::Inspect(table, request, cancel)) => {
+                    let result = tokio::select! {
+                        biased;
+                        result = inspector::load(&mut connection, &table, request) => Some(result),
+                        _ = cancel => None,
+                    };
+                    let result = match result {
+                        Some(Ok(response)) => Ok(response),
+                        Some(Err(error)) if !error.connection_lost() && !matches!(error, crate::db::ConnectError::Timeout(_)) => Err(error.to_string()),
+                        result => {
+                            let message = match result {
+                                Some(Err(error)) => error.to_string(),
+                                _ => "Table inspection canceled. The connection was closed.".into(),
+                            };
+                            // Start disconnect before dropping Conn so the driver won't drain it in the background.
+                            let _ = tokio::time::timeout(Duration::from_millis(100), connection.disconnect()).await;
+                            events.session(id, SessionEvent::Lost(message)).await;
+                            break;
+                        }
+                    };
+                    events.session(id, SessionEvent::Inspected(result)).await;
                     keepalive.reset();
                 }
                 Some(SessionCommand::Disconnect) | None => {

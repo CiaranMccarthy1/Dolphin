@@ -3,6 +3,7 @@
 pub(crate) mod browser;
 pub(crate) mod editor;
 pub(crate) mod export;
+pub(crate) mod inspector;
 pub(crate) mod library;
 pub(crate) mod results;
 mod sessions;
@@ -89,6 +90,8 @@ pub(crate) struct App {
     pub export_notice: Option<Notice>,
     pub clipboard_notice: Option<&'static str>,
     pub sessions: Vec<Session>,
+    pub inspectors: Vec<inspector::Inspector>,
+    pub active_inspector: Option<Uuid>,
     pub selected: Option<Uuid>,
     pub editor: Workspace,
     pub editor_loaded: bool,
@@ -124,6 +127,8 @@ impl App {
             export_notice: None,
             clipboard_notice: None,
             sessions: Vec::new(),
+            inspectors: Vec::new(),
+            active_inspector: None,
             selected: None,
             editor: Workspace::default(),
             editor_loaded: false,

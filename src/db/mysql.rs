@@ -1,4 +1,5 @@
 mod catalog;
+mod inspector;
 
 use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
@@ -14,7 +15,8 @@ use url::{Host, Url};
 use crate::storage::{Profile, SslMode};
 
 use super::{
-    CancelOutcome, Catalog, Cell, Column, DbBackend, PageLimit, QueryEvent, Table, TableColumn,
+    CancelOutcome, Catalog, Cell, Column, DataPage, DbBackend, Inspection, PageLimit, PageRequest,
+    QueryEvent, Table, TableColumn, quote_identifier,
 };
 
 pub struct MySql {
@@ -95,10 +97,10 @@ impl DbBackend for MySql {
     }
 
     async fn use_schema(&mut self, schema: &str) -> Result<(), ConnectError> {
-        let quoted = schema.replace('`', "``");
+        let quoted = quote_identifier(schema);
         with_timeout(
             self.timeout_seconds,
-            self.conn.query_drop(format!("USE `{quoted}`")),
+            self.conn.query_drop(format!("USE {quoted}")),
         )
         .await
     }
@@ -109,6 +111,18 @@ impl DbBackend for MySql {
 
     async fn columns(&mut self, table: &Table) -> Result<Vec<TableColumn>, ConnectError> {
         self.load_columns(table).await
+    }
+
+    async fn inspect(&mut self, table: &Table) -> Result<Inspection, ConnectError> {
+        self.inspect_table(table).await
+    }
+
+    async fn page(
+        &mut self,
+        table: &Table,
+        request: &PageRequest,
+    ) -> Result<DataPage, ConnectError> {
+        self.load_page(table, request).await
     }
 
     fn cancel(
@@ -181,10 +195,7 @@ impl MySql {
                 let columns = rows.columns();
                 ends_with_rows = !columns.is_empty();
                 if ends_with_rows {
-                    yield QueryEvent::Columns(columns.iter().map(|column| Column {
-                        name: column.name_str().into_owned(),
-                        type_name: format!("{:?}", column.column_type()),
-                    }).collect());
+                    yield QueryEvent::Columns(result_columns(&columns));
                 } else {
                     yield QueryEvent::AffectedRows(rows.affected_rows());
                     if rows.get_warnings() > 0 {
@@ -193,7 +204,7 @@ impl MySql {
                 }
 
                 let mut batch = Vec::new();
-                while let Some(mut row) = rows.try_next().await? {
+                while let Some(row) = rows.try_next().await? {
                     if retained >= page.rows && !batch.is_empty() {
                         yield QueryEvent::Rows(std::mem::take(&mut batch));
                     }
@@ -215,9 +226,7 @@ impl MySql {
                         }
                     }
                     if retained < page.rows {
-                        batch.push(columns.iter().enumerate().map(|(i, column)| {
-                            decode(row.take(i).unwrap_or(Value::NULL), column.column_type(), column.flags(), column.character_set() == 63)
-                        }).collect());
+                        batch.push(result_row(&columns, row));
                         retained += 1;
                         if batch.len() == 128 {
                             yield QueryEvent::Rows(std::mem::take(&mut batch));
@@ -302,6 +311,31 @@ async fn with_timeout<T>(
         .await
         .map_err(|_| ConnectError::Timeout(seconds))?
         .map_err(Into::into)
+}
+
+fn result_columns(columns: &[mysql_async::Column]) -> Vec<Column> {
+    columns
+        .iter()
+        .map(|column| Column {
+            name: column.name_str().into_owned(),
+            type_name: format!("{:?}", column.column_type()),
+        })
+        .collect()
+}
+
+fn result_row(columns: &[mysql_async::Column], mut row: Row) -> Vec<Cell> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            decode(
+                row.take(index).unwrap_or(Value::NULL),
+                column.column_type(),
+                column.flags(),
+                column.character_set() == 63,
+            )
+        })
+        .collect()
 }
 
 fn decode(value: Value, ty: ColumnType, flags: ColumnFlags, binary_collation: bool) -> Cell {

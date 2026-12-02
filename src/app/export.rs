@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
+use crate::db::quote_identifier;
 use crate::storage::write_atomic;
 
 use super::results::{Cell, Rows, cell_text, hex};
@@ -168,10 +169,10 @@ fn write_results<'a>(
         ExportFormat::Sql(table) => {
             let names = names
                 .iter()
-                .map(|name| identifier(name))
+                .map(|name| quote_identifier(name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let prefix = format!("INSERT INTO {} ({names}) VALUES (", identifier(table));
+            let prefix = format!("INSERT INTO {} ({names}) VALUES (", quote_identifier(table));
             for row in rows {
                 out.write_all(prefix.as_bytes())?;
                 for (column, cell) in row.enumerate() {
@@ -221,10 +222,6 @@ fn json_cell(out: &mut impl Write, cell: &Cell) -> Result<()> {
     };
     serde_json::to_writer(out, &value)?;
     Ok(())
-}
-
-fn identifier(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
 }
 
 fn check_sql_names(table: &str, names: &[&str]) -> Result<()> {

@@ -99,6 +99,18 @@ pub(super) fn panel(
             if ui.button("Cancel query").clicked() {
                 action = Some(Action::Cancel);
             }
+        } else if let Some(loading) = &session.inspector {
+            ui.spinner();
+            ui.label(format!(
+                "Inspecting table ({:.1} s)",
+                loading.started.elapsed().as_secs_f32()
+            ));
+            if ui
+                .add_enabled(loading.cancel.is_some(), egui::Button::new("Cancel"))
+                .clicked()
+            {
+                action = Some(Action::Cancel);
+            }
         } else if session.output_tab == Some(tab)
             && let Some(elapsed) = session.output.elapsed
         {

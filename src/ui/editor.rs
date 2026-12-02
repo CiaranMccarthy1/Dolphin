@@ -1,4 +1,4 @@
-mod layout;
+pub(super) mod layout;
 
 use std::any::TypeId;
 use std::ops::Range;
@@ -25,6 +25,7 @@ pub(super) struct EditorView {
 impl Dolphin {
     pub(super) fn open_workspace(&mut self, profile: Uuid) {
         self.welcome = false;
+        self.app.active_inspector = None;
         self.app.selected = Some(profile);
         if self.app.editor_loaded {
             let active = self
@@ -86,11 +87,7 @@ impl Dolphin {
             .sessions
             .iter_mut()
             .find(|s| Some(s.profile.id) == tab.profile);
-        let session_ready = session.as_ref().is_some_and(|s| {
-            s.status == crate::app::SessionStatus::Connected
-                && s.started.is_none()
-                && !s.browser.loading()
-        });
+        let session_ready = session.as_deref().is_some_and(crate::app::Session::idle);
         let name = self.app.profiles.iter().find(|p| Some(p.id) == tab.profile);
         let mut action = None;
         let mut run_button = false;

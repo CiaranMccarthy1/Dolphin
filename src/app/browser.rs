@@ -7,7 +7,7 @@ use crate::db::{ConnectError, DbBackend};
 
 pub(crate) use crate::db::{Catalog, Object, ObjectKind, Table, TableColumn};
 
-use super::sessions::{SessionCommand, SessionStatus};
+use super::sessions::SessionCommand;
 use super::{App, Command};
 
 pub(crate) enum Load {
@@ -69,9 +69,7 @@ impl Browser {
 impl App {
     pub fn load_metadata(&mut self, id: Uuid, request: Load) {
         if let Some(session) = self.sessions.iter_mut().find(|s| s.profile.id == id)
-            && session.status == SessionStatus::Connected
-            && session.started.is_none()
-            && !session.browser.loading()
+            && session.idle()
         {
             let (send, cancel) = oneshot::channel();
             session.browser.cancel = Some(send);

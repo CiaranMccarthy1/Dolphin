@@ -308,3 +308,161 @@ async fn paged_results_resume_without_reexecuting_sql() {
         "{count:?}"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires fresh Docker Compose MySQL and MariaDB inspector fixtures"]
+async fn inspects_and_pages_tables_on_both_engines() {
+    use dolphin::db::{PageRequest, Table};
+
+    for port in [3307, 3308] {
+        let mut conn = MySql::connect(&profile(port), "dolphin").await.unwrap();
+        let table = Table {
+            schema: "dolphin".into(),
+            name: "inspector`items".into(),
+        };
+        let info = conn.inspect(&table).await.unwrap();
+        assert_eq!(info.columns.len(), 5);
+        let label = &info.columns[3];
+        assert_eq!(label.name, "label`text");
+        assert!(!label.nullable);
+        assert!(
+            label
+                .default
+                .as_deref()
+                .is_some_and(|value| value.contains("new"))
+        );
+        assert_eq!(label.comment, "Item label");
+        let generated = &info.columns[4];
+        assert!(generated.extra.contains("GENERATED"), "{generated:?}");
+        assert!(generated.generation.contains("item_id"), "{generated:?}");
+        let primary: Vec<_> = info
+            .indexes
+            .iter()
+            .filter(|part| part.name == "PRIMARY")
+            .map(|part| (part.position, part.column.as_deref(), part.unique))
+            .collect();
+        assert_eq!(
+            primary,
+            [(1, Some("tenant_id"), true), (2, Some("item_id"), true)]
+        );
+        assert!(
+            info.indexes
+                .iter()
+                .any(|part| part.name == "inspector_label"
+                    && part.column.as_deref() == Some("label`text"))
+        );
+        assert_eq!(info.foreign_keys.len(), 2);
+        for (fk, (column, target_column)) in info
+            .foreign_keys
+            .iter()
+            .zip([("tenant_id", "tenant_id"), ("parent_id", "parent_id")])
+        {
+            assert_eq!(fk.name, "inspector_parent_fk");
+            assert_eq!(fk.column, column);
+            assert_eq!(fk.target.schema, "dolphin");
+            assert_eq!(fk.target.name, "inspector_parent");
+            assert_eq!(fk.target_column, target_column);
+            assert_eq!(fk.on_delete, "CASCADE");
+        }
+        let ddl = info.ddl.unwrap();
+        assert!(ddl.contains("`inspector``items`"));
+        assert!(ddl.contains("`label``text`"));
+        assert_eq!(info.triggers.len(), 1);
+        assert_eq!(info.triggers[0].name, "inspector_insert");
+        assert_eq!(info.triggers[0].timing, "BEFORE");
+        assert_eq!(info.triggers[0].event, "INSERT");
+        assert!(info.triggers[0].body.contains("TRIM("));
+
+        let mut request = PageRequest {
+            limit: 1,
+            offset: 0,
+            filter: "tenant_id IN (SELECT tenant_id FROM dolphin.inspector_parent)".into(),
+            sort: Some(("label`text".into(), true)),
+            key: vec!["tenant_id".into(), "item_id".into()],
+        };
+        let first = conn.page(&table, &request).await.unwrap();
+        assert_eq!(first.columns[3].name, "label`text");
+        assert!(first.more);
+        assert_eq!(
+            first.rows,
+            [vec![
+                Cell::Int(1),
+                Cell::Int(1),
+                Cell::Int(10),
+                Cell::Text("zeta".into()),
+                Cell::Int(2)
+            ]]
+        );
+        request.offset = 1;
+        let second = conn.page(&table, &request).await.unwrap();
+        assert!(second.more);
+        assert_eq!(second.rows[0][1], Cell::Int(3));
+        request.offset = 3;
+        let last = conn.page(&table, &request).await.unwrap();
+        assert!(!last.more);
+        assert_eq!(last.rows.len(), 1);
+        assert_eq!(last.rows[0][3], Cell::Text("a; b".into()));
+
+        request.offset = 0;
+        request.filter = "`label``text` = 'a; b'".into();
+        let filtered = conn.page(&table, &request).await.unwrap();
+        assert_eq!(filtered.rows.len(), 1);
+        assert_eq!(filtered.rows[0][1], Cell::Int(2));
+        assert!(!filtered.more);
+        request.filter = "item_id < 0".into();
+        let empty = conn.page(&table, &request).await.unwrap();
+        assert_eq!(empty.columns.len(), 5);
+        assert!(empty.rows.is_empty() && !empty.more);
+
+        request.filter = "missing_column = 1".into();
+        assert!(matches!(
+            conn.page(&table, &request).await.unwrap_err(),
+            ConnectError::Server { code: 1054, .. }
+        ));
+        query(
+            &mut conn,
+            "SET SESSION sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES'",
+            1,
+        )
+        .await
+        .unwrap();
+        request.filter = r#""label`text" = 'a; b'"#.into();
+        assert_eq!(conn.page(&table, &request).await.unwrap().rows.len(), 1);
+
+        let partitioned = Table {
+            name: "inspector_partitions".into(),
+            ..table.clone()
+        };
+        let definition = conn.inspect(&partitioned).await.unwrap().ddl.unwrap();
+        assert!(definition.contains("PARTITION BY RANGE"));
+        assert!(definition.contains("p_small"));
+        let view = Table {
+            name: "inspector_view".into(),
+            ..table
+        };
+        assert!(
+            conn.inspect(&view)
+                .await
+                .unwrap()
+                .ddl
+                .unwrap()
+                .contains("VIEW")
+        );
+        request.filter.clear();
+        request.key.clear();
+        request.sort = Some(("id".into(), false));
+        request.limit = 1001;
+        let view_rows = conn.page(&view, &request).await.unwrap();
+        assert_eq!(view_rows.rows, [vec![Cell::Int(10)], vec![Cell::Int(100)]]);
+
+        let large = Table {
+            name: "big_table".into(),
+            ..view
+        };
+        request.limit = 1001;
+        let capped = conn.page(&large, &request).await.unwrap();
+        assert_eq!(capped.rows.len(), 1000);
+        assert!(capped.more);
+        conn.disconnect().await.unwrap();
+    }
+}

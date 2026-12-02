@@ -1,6 +1,8 @@
 //! Database backend interface and implementations.
 
 mod catalog;
+pub(crate) mod inspector;
+pub(crate) mod lex;
 mod mysql;
 
 use std::future::Future;
@@ -11,6 +13,7 @@ use futures_util::Stream;
 use crate::storage::Profile;
 
 pub use catalog::{Catalog, Object, ObjectKind, Table, TableColumn};
+pub use inspector::{DataPage, ForeignKey, Inspection, PageRequest, quote_identifier};
 pub use mysql::{ConnectError, MySql};
 
 pub trait DbBackend: Sized + Send {
@@ -47,6 +50,17 @@ pub trait DbBackend: Sized + Send {
         &mut self,
         table: &Table,
     ) -> impl Future<Output = Result<Vec<TableColumn>, Self::ConnectionError>> + Send;
+
+    fn inspect(
+        &mut self,
+        table: &Table,
+    ) -> impl Future<Output = Result<Inspection, Self::ConnectionError>> + Send;
+
+    fn page(
+        &mut self,
+        table: &Table,
+        request: &PageRequest,
+    ) -> impl Future<Output = Result<DataPage, Self::ConnectionError>> + Send;
 
     fn execute<'a>(
         &'a mut self,

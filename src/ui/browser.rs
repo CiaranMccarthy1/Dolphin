@@ -1,12 +1,17 @@
 use eframe::egui;
 use egui::{Button, Id, Ui};
 
+use crate::app::Session;
 use crate::app::browser::{Load, Object, ObjectKind, Table, TableColumn};
-use crate::app::{Session, SessionStatus};
 
 #[derive(Default)]
 pub(super) struct BrowserView {
     filter: String,
+}
+
+pub(super) enum Action {
+    Load(Load),
+    Inspect(Table, bool),
 }
 
 enum Row<'a> {
@@ -17,24 +22,23 @@ enum Row<'a> {
 }
 
 impl BrowserView {
-    pub fn show(&mut self, ui: &mut Ui, session: &mut Session, reserve: f32) -> Option<Load> {
+    pub fn show(&mut self, ui: &mut Ui, session: &mut Session, reserve: f32) -> Option<Action> {
         let id = ui.make_persistent_id(("schema-browser", session.profile.id));
         let root = id.with("root");
         let mut open = expanded(ui, root, false);
+        let available = session.idle();
         let browser = &mut session.browser;
-        let idle = session.status == SessionStatus::Connected && session.started.is_none();
-        let available = idle && !browser.loading();
         let mut action = None;
         ui.horizontal(|ui| {
             if tree_button(ui, "Schemas", open, true).clicked() {
                 open = !open;
                 set_expanded(ui, root, open);
                 if open && available && browser.catalog.is_none() {
-                    action = Some(Load::Catalog);
+                    action = Some(Action::Load(Load::Catalog));
                 }
             }
             if open && ui.add_enabled(available, Button::new("Refresh")).clicked() {
-                action = Some(Load::Catalog);
+                action = Some(Action::Load(Load::Catalog));
             }
         });
         if !open {
@@ -60,7 +64,7 @@ impl BrowserView {
         }
         let Some(catalog) = &browser.catalog else {
             if available && browser.error.is_none() && action.is_none() {
-                action = Some(Load::Catalog);
+                action = Some(Action::Load(Load::Catalog));
             }
             return action;
         };
@@ -156,22 +160,30 @@ impl BrowserView {
                             };
                             let response =
                                 tree_button(ui, &label, open, has_columns).on_hover_text(&label);
-                            if response.clicked() && has_columns && (open || cached || available) {
+                            if response.double_clicked() && has_columns {
+                                action = Some(Action::Inspect(table.clone(), false));
+                            } else if response.clicked()
+                                && has_columns
+                                && (open || cached || available)
+                            {
                                 set_expanded(ui, row, !open);
                                 if !open && !cached {
-                                    action = Some(Load::Columns(table));
+                                    action = Some(Action::Load(Load::Columns(table.clone())));
                                 }
                             }
                             response.context_menu(|ui| {
-                                if has_columns {
-                                    ui.add_enabled(false, Button::new("Select Rows"));
+                                if has_columns && ui.button("Select Rows – Limit 1000").clicked()
+                                {
+                                    action = Some(Action::Inspect(table.clone(), true));
+                                    ui.close();
                                 }
                                 if ui.button("Copy name").clicked() {
                                     ui.ctx().copy_text(object.name.clone());
                                     ui.close();
                                 }
-                                if has_columns {
-                                    ui.add_enabled(false, Button::new("Inspect"));
+                                if has_columns && ui.button("Inspect").clicked() {
+                                    action = Some(Action::Inspect(table, false));
+                                    ui.close();
                                 }
                             });
                         }

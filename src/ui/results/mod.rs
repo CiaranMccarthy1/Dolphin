@@ -104,7 +104,7 @@ pub(super) fn panel(
             index,
             set,
             session.paused || session.started.is_none(),
-            export_pending,
+            Some(export_pending),
         );
         (action.or(grid_action), frame)
     } else {
@@ -120,13 +120,13 @@ pub(super) fn panel(
     }
 }
 
-fn grid(
+pub(super) fn grid(
     ui: &mut Ui,
     id: Id,
     set_index: usize,
     set: &ResultSet,
     can_sort: bool,
-    export_pending: bool,
+    export_pending: Option<bool>,
 ) -> (Option<Action>, GridFrame) {
     let mut state = ui
         .data(|data| data.get_temp::<GridState>(id))
@@ -147,40 +147,42 @@ fn grid(
         if set.sorting {
             ui.spinner();
         }
-        ui.add_enabled_ui(!export_pending, |ui| {
-            ui.menu_button("Export", |ui| {
-                for (title, format) in [
-                    ("CSV…", ExportFormat::Csv),
-                    ("TSV…", ExportFormat::Tsv),
-                    ("JSON…", ExportFormat::Json),
-                ] {
-                    if ui.button(title).clicked() {
-                        action = Some(Action::Export(set_index, state.columns.clone(), format));
+        if let Some(export_pending) = export_pending {
+            ui.add_enabled_ui(!export_pending, |ui| {
+                ui.menu_button("Export", |ui| {
+                    for (title, format) in [
+                        ("CSV…", ExportFormat::Csv),
+                        ("TSV…", ExportFormat::Tsv),
+                        ("JSON…", ExportFormat::Json),
+                    ] {
+                        if ui.button(title).clicked() {
+                            action = Some(Action::Export(set_index, state.columns.clone(), format));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.export_table)
+                            .hint_text("SQL table name")
+                            .desired_width(140.0),
+                    );
+                    if ui
+                        .add_enabled(
+                            !state.export_table.trim().is_empty(),
+                            Button::new("SQL inserts…"),
+                        )
+                        .clicked()
+                    {
+                        action = Some(Action::Export(
+                            set_index,
+                            state.columns.clone(),
+                            ExportFormat::Sql(state.export_table.trim().to_owned()),
+                        ));
                         ui.close();
                     }
-                }
-                ui.separator();
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.export_table)
-                        .hint_text("SQL table name")
-                        .desired_width(140.0),
-                );
-                if ui
-                    .add_enabled(
-                        !state.export_table.trim().is_empty(),
-                        Button::new("SQL inserts…"),
-                    )
-                    .clicked()
-                {
-                    action = Some(Action::Export(
-                        set_index,
-                        state.columns.clone(),
-                        ExportFormat::Sql(state.export_table.trim().to_owned()),
-                    ));
-                    ui.close();
-                }
+                });
             });
-        });
+        }
         if ui
             .add_enabled(state.selected.is_some(), Button::new("Copy selection"))
             .clicked()

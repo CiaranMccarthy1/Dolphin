@@ -67,6 +67,25 @@ impl ResultSet {
         }
     }
 
+    pub(super) fn from_page(
+        columns: Vec<Column>,
+        rows: Vec<Vec<Cell>>,
+        sort: Option<Sort>,
+    ) -> Self {
+        let mut set = Self::new(columns);
+        set.rows.append(rows);
+        set.sort = sort;
+        set
+    }
+
+    pub fn copy(&self, selection: CopySelection) -> Option<CopyRows> {
+        (*selection.rows.end() < self.rows.len).then(|| CopyRows {
+            rows: self.rows.clone(),
+            order: self.order.clone(),
+            selection,
+        })
+    }
+
     pub fn source_row(&self, index: usize) -> usize {
         self.order.as_ref().map_or(index, |order| order[index])
     }
@@ -245,13 +264,9 @@ impl App {
     pub fn copy_rows(&mut self, session: Uuid, set: usize, selection: CopySelection) {
         if let Some(session) = self.sessions.iter().find(|s| s.profile.id == session)
             && let Some(result) = session.output.sets.get(set)
-            && *selection.rows.end() < result.rows.len
+            && let Some(copy) = result.copy(selection)
         {
-            self.dispatch(Command::CopyRows(CopyRows {
-                rows: result.rows.clone(),
-                order: result.order.clone(),
-                selection,
-            }));
+            self.dispatch(Command::CopyRows(copy));
         }
     }
 }

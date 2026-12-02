@@ -162,3 +162,27 @@ The release build exported all 500,000 fixture rows to a 13,919,821-byte CSV on
 X11. Process RSS rose from 189.9 MiB with the result loaded to a sampled peak
 of 191.2 MiB during export. With disk sync deliberately delayed, the history
 window opened while the export was still in progress.
+
+## Table inspector
+
+Double-click a table or view in the schema browser, or right-click it and
+choose **Inspect**. Open **Columns**, **Indexes**, **Foreign keys**, **DDL**,
+or **Triggers** to inspect its structure. Click a foreign key's referenced
+table to open it in another tab. **Copy DDL** copies the server definition,
+and **Refresh structure** reloads the metadata.
+
+Open **Data** to browse the first 100 rows, or choose **Select Rows – Limit
+1000** from the sidebar context menu to open a 1,000-row page. Change **Page
+size** or enter a SQL predicate without the WHERE keyword (for example
+`id > 10`), then choose **Apply**. The field accepts one expression and
+excludes SQL comments, statement separators, and parameter placeholders.
+Click a column header to sort across all matching rows on the server. Use
+**Previous** and **Next** to page through that order. Dolphin uses a primary
+key or a suitable unique index to break sorting ties when available. Tables
+without either can have unstable page order, and concurrent writes can move
+rows between pages.
+
+Fresh MySQL and MariaDB fixtures include composite keys, a generated column,
+a partitioned table, and identifiers with embedded backticks. To add them to
+an existing development fixture, import [docker/inspector.sql](docker/inspector.sql)
+into its `dolphin` schema.
