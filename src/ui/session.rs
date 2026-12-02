@@ -1,13 +1,17 @@
 use eframe::egui;
 
-use crate::app::{Cell, Session, SessionStatus};
+use crate::app::results::{CopySelection, MAX_ROWS, Sort};
+use crate::app::{Session, SessionStatus};
 
-use super::connections::show_notice;
+use super::results::{self, GridFrame};
 
 pub(super) enum Action {
     Cancel,
     Disconnect,
     Reconnect,
+    Advance(bool),
+    Sort(usize, Sort),
+    Copy(usize, CopySelection),
 }
 
 pub(super) fn sidebar(ui: &mut egui::Ui, session: &Session, selected: bool) -> bool {
@@ -33,7 +37,7 @@ pub(super) fn panel(
     session: &mut Session,
     tab: uuid::Uuid,
     saved: bool,
-) -> Option<Action> {
+) -> (Option<Action>, GridFrame) {
     let mut action = None;
     ui.horizontal(|ui| {
         ui.label(&session.profile.name);
@@ -76,12 +80,17 @@ pub(super) fn panel(
         ui.label("Row limit");
         ui.add_enabled(
             session.started.is_none(),
-            egui::DragValue::new(&mut session.row_limit).range(1..=1_000_000),
+            egui::DragValue::new(&mut session.row_limit).range(1..=MAX_ROWS),
         );
         if let Some(started) = session.started {
-            ui.spinner();
+            let status = if session.paused {
+                "Paused"
+            } else {
+                ui.spinner();
+                "Running"
+            };
             ui.label(format!(
-                "Running ({:.1} s)",
+                "{status} ({:.1} s)",
                 started.elapsed().as_secs_f32()
             ));
             if ui.button("Cancel query").clicked() {
@@ -93,75 +102,10 @@ pub(super) fn panel(
             ui.label(format!("Elapsed {:.1} ms", elapsed.as_secs_f64() * 1000.0));
         }
     });
-    if session.output_tab != Some(tab) {
-        return action;
-    }
-    show_notice(ui, session.output.notice.as_ref());
-
-    if let Some(limit) = session.output.limit {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            format!("Limited to {limit} rows"),
-        );
-    }
-    if session.output.affected > 0 {
-        ui.label(format!("Rows affected: {}", session.output.affected));
-    }
-    if session.output.warnings > 0 {
-        ui.label(format!("Warnings: {}", session.output.warnings));
-    }
-    if !session.output.columns.is_empty() {
-        let count = session.output.rows.len();
-        ui.label(format!("Latest result · {count} rows"));
-        egui::ScrollArea::both()
-            .id_salt("result-preview")
-            .show(ui, |ui| {
-                let columns = session
-                    .output
-                    .columns
-                    .iter()
-                    .take(12)
-                    .map(|column| clip(&column.name))
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                ui.strong(columns);
-                for row in session.output.rows.iter().take(24) {
-                    ui.monospace(
-                        row.iter()
-                            .take(12)
-                            .map(cell)
-                            .collect::<Vec<_>>()
-                            .join(" | "),
-                    );
-                }
-                if count > 24 || session.output.columns.len() > 12 {
-                    ui.label("Preview shows up to 24 rows and 12 columns");
-                }
-            });
-    }
-    action
-}
-
-fn cell(cell: &Cell) -> String {
-    match cell {
-        Cell::Null => "NULL".into(),
-        Cell::Int(value) => value.to_string(),
-        Cell::UInt(value) => value.to_string(),
-        Cell::Float(value) => value.to_string(),
-        Cell::Bytes(bytes) => format!("[{} bytes]", bytes.len()),
-        Cell::Decimal(text)
-        | Cell::Text(text)
-        | Cell::Date(text)
-        | Cell::DateTime(text)
-        | Cell::Time(text)
-        | Cell::Json(text) => clip(text),
-    }
-}
-
-fn clip(text: &str) -> String {
-    if let Some((end, _)) = text.char_indices().nth(80) {
-        format!("{}…", &text[..end])
+    if session.output_tab == Some(tab) {
+        let (grid_action, frame) = results::panel(ui, session);
+        (action.or(grid_action), frame)
     } else {
-        text.into()
+        (action, GridFrame::default())
     }
 }

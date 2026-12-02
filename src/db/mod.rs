@@ -54,11 +54,24 @@ pub trait DbBackend: Sized + Send {
         row_limit: usize,
     ) -> impl Stream<Item = Result<QueryEvent, Self::ConnectionError>> + Send + 'a;
 
+    fn execute_paged<'a>(
+        &'a mut self,
+        sql: &'a str,
+        retained: usize,
+        pages: &'a mut tokio::sync::watch::Receiver<PageLimit>,
+    ) -> impl Stream<Item = Result<QueryEvent, Self::ConnectionError>> + Send + 'a;
+
     // The returned operation owns its inputs so it can run alongside execute.
     fn cancel(
         &self,
         sql: &str,
     ) -> impl Future<Output = Result<CancelOutcome, Self::ConnectionError>> + Send + 'static;
+}
+
+#[derive(Clone, Copy)]
+pub struct PageLimit {
+    pub rows: usize,
+    pub drain: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]

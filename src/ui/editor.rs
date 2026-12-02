@@ -49,6 +49,9 @@ impl Dolphin {
     }
 
     pub(super) fn editor_panel(&mut self, ui: &mut Ui) {
+        if let Some(error) = self.app.clipboard_notice {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
         if let Some(error) = &self.app.editor_notice {
             show_notice(
                 ui,
@@ -148,7 +151,7 @@ impl Dolphin {
         changed |= tab.profile != before;
         let next_profile = tab.profile;
         let editor_height = if session.is_some() {
-            ui.available_height() * 0.56
+            ui.available_height() * 0.43
         } else {
             ui.available_height()
         };
@@ -163,8 +166,9 @@ impl Dolphin {
         changed |= edited;
         if let Some(session) = session {
             ui.separator();
-            action = session::panel(ui, session, id, name.is_some())
-                .map(|action| (session.profile.id, action));
+            let (request, frame) = session::panel(ui, session, id, name.is_some());
+            self.grid_frame = frame;
+            action = request.map(|action| (session.profile.id, action));
         }
         if next_profile != before {
             self.app.selected =
@@ -180,6 +184,11 @@ impl Dolphin {
             match action {
                 session::Action::Cancel => self.app.cancel(profile),
                 session::Action::Disconnect => self.app.disconnect(profile),
+                session::Action::Advance(drain) => self.app.advance_result(profile, drain),
+                session::Action::Sort(set, sort) => self.app.sort_result(profile, set, sort),
+                session::Action::Copy(set, selection) => {
+                    self.app.copy_rows(profile, set, selection)
+                }
                 session::Action::Reconnect => {
                     connect = self.app.profiles.iter().find(|p| p.id == profile).cloned();
                 }

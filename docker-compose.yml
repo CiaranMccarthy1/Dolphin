@@ -11,6 +11,7 @@ services:
     volumes:
       - mysql-data:/var/lib/mysql
       - ./docker/seed.sql:/docker-entrypoint-initdb.d/01-seed.sql:ro
+      - ./docker/big-table.sql:/docker-entrypoint-initdb.d/03-big-table.sql:ro
     healthcheck:
       test: [CMD-SHELL, 'mysql --protocol=TCP -h 127.0.0.1 -u "$$MYSQL_USER" -p"$$MYSQL_PASSWORD" "$$MYSQL_DATABASE" -e "SELECT id FROM column_types LIMIT 1"']
       interval: 5s
@@ -30,6 +31,7 @@ services:
     volumes:
       - mariadb-data:/var/lib/mysql
       - ./docker/seed.sql:/docker-entrypoint-initdb.d/01-seed.sql:ro
+      - ./docker/big-table.sql:/docker-entrypoint-initdb.d/03-big-table.sql:ro
       - ./docker/mariadb-types.sql:/docker-entrypoint-initdb.d/02-mariadb-types.sql:ro
     healthcheck:
       test: [CMD-SHELL, 'mariadb --protocol=TCP -h 127.0.0.1 -u "$$MARIADB_USER" -p"$$MARIADB_PASSWORD" "$$MARIADB_DATABASE" -e "SELECT id FROM column_types LIMIT 1"']

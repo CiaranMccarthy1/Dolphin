@@ -2,6 +2,7 @@
 
 pub(crate) mod browser;
 pub(crate) mod editor;
+pub(crate) mod results;
 mod sessions;
 
 use std::collections::HashMap;
@@ -17,19 +18,21 @@ use uuid::Uuid;
 use crate::db::{DbBackend, MySql};
 use crate::storage::{Storage, Workspace};
 
-pub(crate) use crate::db::Cell;
 pub(crate) use crate::storage::{PasswordInput, PasswordStore, Profile, SslMode};
 pub(crate) use sessions::{Session, SessionStatus};
 use sessions::{SessionCommand, SessionEvent};
 
 pub(crate) enum Command {
     SaveEditor(u64, Workspace),
+    SortResult(results::SortRequest),
+    CopyRows(results::CopyRows),
     Save(Profile, PasswordInput),
     Delete(Uuid),
     Test(Profile, PasswordInput, oneshot::Receiver<()>),
     Open(Profile, PasswordInput),
     Session(Uuid, SessionCommand),
     FrameTimes {
+        grid_rows: Option<usize>,
         frames: u64,
         mean_ms: f64,
         max_ms: f64,
@@ -38,6 +41,8 @@ pub(crate) enum Command {
 }
 
 enum Event {
+    Sorted(results::Sorted),
+    Copied(Result<String, &'static str>),
     EditorLoaded(Result<Workspace>),
     EditorSaved(u64, Result<()>),
     Loaded(Result<Vec<Profile>>),
@@ -67,6 +72,7 @@ pub(crate) struct App {
     pub activity: Option<Activity>,
     pub notice: Option<Notice>,
     pub ready: bool,
+    pub clipboard_notice: Option<&'static str>,
     pub sessions: Vec<Session>,
     pub selected: Option<Uuid>,
     pub editor: Workspace,
@@ -94,6 +100,7 @@ impl App {
             activity: Some(Activity::Loading),
             notice: None,
             ready: false,
+            clipboard_notice: None,
             sessions: Vec::new(),
             selected: None,
             editor: Workspace::default(),
@@ -126,7 +133,9 @@ impl App {
             Command::Open(..)
             | Command::Session(..)
             | Command::FrameTimes { .. }
-            | Command::SaveEditor(..) => {
+            | Command::SaveEditor(..)
+            | Command::SortResult(..)
+            | Command::CopyRows(..) => {
                 if self.commands.send(command).is_err() {
                     self.worker_stopped();
                 }
@@ -158,6 +167,14 @@ impl App {
         let mut close_dialog = false;
         for _ in 0..16 {
             match self.events.try_recv() {
+                Ok(Event::Sorted(sorted)) => self.apply_sort(sorted),
+                Ok(Event::Copied(result)) => match result {
+                    Ok(text) => {
+                        self.clipboard_notice = None;
+                        ctx.copy_text(text);
+                    }
+                    Err(error) => self.clipboard_notice = Some(error),
+                },
                 Ok(Event::EditorLoaded(Ok(workspace))) => {
                     self.editor = workspace;
                     self.editor_loaded = true;
@@ -222,7 +239,11 @@ impl App {
             Event::Loaded(Err(error)) | Event::Changed(Err(error)) | Event::Tested(Err(error)) => {
                 error
             }
-            Event::Session(..) | Event::EditorLoaded(..) | Event::EditorSaved(..) => return false,
+            Event::Session(..)
+            | Event::EditorLoaded(..)
+            | Event::EditorSaved(..)
+            | Event::Sorted(..)
+            | Event::Copied(..) => return false,
         };
         self.notice = Some(Notice {
             text: format!("{error:#}"),
@@ -279,6 +300,25 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
 
     while let Some(command) = commands.recv().await {
         let event = match command {
+            Command::SortResult(request) => {
+                let events = events.clone();
+                tokio::spawn(async move {
+                    if let Ok(sorted) = tokio::task::spawn_blocking(move || request.run()).await {
+                        events.send(Event::Sorted(sorted)).await;
+                    }
+                });
+                continue;
+            }
+            Command::CopyRows(request) => {
+                let events = events.clone();
+                tokio::spawn(async move {
+                    if let Ok(copied) = tokio::task::spawn_blocking(move || request.format()).await
+                    {
+                        events.send(Event::Copied(copied)).await;
+                    }
+                });
+                continue;
+            }
             Command::SaveEditor(revision, workspace) => {
                 let result = tokio::task::block_in_place(|| storage.save_editor(&workspace));
                 if result.is_err() && events.events.is_closed() {
@@ -340,12 +380,17 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
                 continue;
             }
             Command::FrameTimes {
+                grid_rows,
                 frames,
                 mean_ms,
                 max_ms,
                 ui_max_ms,
             } => {
-                tracing::debug!(target: "dolphin::frames", frames, mean_ms, max_ms, ui_max_ms, "UI frames while a query was running");
+                if let Some(rows) = grid_rows {
+                    tracing::debug!(target: "dolphin::grid_frames", rows, frames, mean_ms, max_ms, ui_max_ms, "UI frames while scrolling the result grid");
+                } else {
+                    tracing::debug!(target: "dolphin::frames", frames, mean_ms, max_ms, ui_max_ms, "UI frames while a query was running");
+                }
                 continue;
             }
         };

@@ -13,7 +13,9 @@ use url::{Host, Url};
 
 use crate::storage::{Profile, SslMode};
 
-use super::{CancelOutcome, Catalog, Cell, Column, DbBackend, QueryEvent, Table, TableColumn};
+use super::{
+    CancelOutcome, Catalog, Cell, Column, DbBackend, PageLimit, QueryEvent, Table, TableColumn,
+};
 
 pub struct MySql {
     conn: Conn,
@@ -146,11 +148,34 @@ impl DbBackend for MySql {
         sql: &'a str,
         row_limit: usize,
     ) -> impl Stream<Item = Result<QueryEvent, ConnectError>> + Send + 'a {
+        self.query_stream(sql, row_limit, 0, None)
+    }
+
+    fn execute_paged<'a>(
+        &'a mut self,
+        sql: &'a str,
+        retained: usize,
+        pages: &'a mut tokio::sync::watch::Receiver<PageLimit>,
+    ) -> impl Stream<Item = Result<QueryEvent, ConnectError>> + Send + 'a {
+        let limit = pages.borrow().rows;
+        self.query_stream(sql, limit, retained, Some(pages))
+    }
+}
+
+impl MySql {
+    fn query_stream<'a>(
+        &'a mut self,
+        sql: &'a str,
+        row_limit: usize,
+        offset: usize,
+        mut pages: Option<&'a mut tokio::sync::watch::Receiver<PageLimit>>,
+    ) -> impl Stream<Item = Result<QueryEvent, ConnectError>> + Send + 'a {
         async_stream::try_stream! {
             let started = Instant::now();
             let mut query = self.conn.query_iter(format!("{} {sql}", self.marker)).await?;
-            let mut retained = 0;
-            let mut limited = false;
+            let mut retained = offset;
+            let mut page = PageLimit { rows: row_limit, drain: pages.as_ref().is_none_or(|rx| rx.borrow().drain) };
+            let mut reported = None;
             let mut ends_with_rows = false;
             while let Some(mut rows) = query.stream::<Row>().await? {
                 let columns = rows.columns();
@@ -169,7 +194,27 @@ impl DbBackend for MySql {
 
                 let mut batch = Vec::new();
                 while let Some(mut row) = rows.try_next().await? {
-                    if retained < row_limit {
+                    if retained >= page.rows && !batch.is_empty() {
+                        yield QueryEvent::Rows(std::mem::take(&mut batch));
+                    }
+                    while retained >= page.rows {
+                        if reported != Some(page.rows) {
+                            reported = Some(page.rows);
+                            yield QueryEvent::Limited(page.rows);
+                        }
+                        if page.drain {
+                            break;
+                        }
+                        if let Some(rx) = pages.as_mut() {
+                            // Wait with the original cursor intact. The owning task can cancel.
+                            if rx.changed().await.is_err() {
+                                page.drain = true;
+                            } else {
+                                page = *rx.borrow_and_update();
+                            }
+                        }
+                    }
+                    if retained < page.rows {
                         batch.push(columns.iter().enumerate().map(|(i, column)| {
                             decode(row.take(i).unwrap_or(Value::NULL), column.column_type(), column.flags(), column.character_set() == 63)
                         }).collect());
@@ -177,12 +222,6 @@ impl DbBackend for MySql {
                         if batch.len() == 128 {
                             yield QueryEvent::Rows(std::mem::take(&mut batch));
                         }
-                    } else if !limited {
-                        if !batch.is_empty() {
-                            yield QueryEvent::Rows(std::mem::take(&mut batch));
-                        }
-                        limited = true;
-                        yield QueryEvent::Limited(row_limit);
                     }
                 }
                 if !batch.is_empty() {
@@ -197,9 +236,7 @@ impl DbBackend for MySql {
             yield QueryEvent::Elapsed(started.elapsed());
         }
     }
-}
 
-impl MySql {
     fn options(profile: &Profile, password: &str) -> Result<OptsBuilder, ConnectError> {
         let mut url = Self::connection_url(profile)?;
         url.set_query(None);

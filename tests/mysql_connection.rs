@@ -254,3 +254,57 @@ async fn catalog_maps_objects_column_flags_and_estimates() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires the Docker Compose MySQL fixture on port 3307"]
+async fn paged_results_resume_without_reexecuting_sql() {
+    use dolphin::db::PageLimit;
+    use futures_util::pin_mut;
+    use tokio::sync::watch;
+
+    let mut conn = MySql::connect(&profile(3307), "dolphin").await.unwrap();
+    let (page, mut pages) = watch::channel(PageLimit {
+        rows: 2,
+        drain: false,
+    });
+    {
+        let stream = conn.execute_paged(
+            "SELECT id, (@dolphin_page_hits := COALESCE(@dolphin_page_hits, 0) + 1) FROM big_table WHERE id < 8 ORDER BY id",
+            0,
+            &mut pages,
+        );
+        pin_mut!(stream);
+        let mut rows = Vec::new();
+        while let Some(event) = stream.try_next().await.unwrap() {
+            match event {
+                QueryEvent::Rows(batch) => rows.extend(batch),
+                QueryEvent::Limited(2) => {
+                    assert_eq!(rows.len(), 2);
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(30), stream.try_next())
+                            .await
+                            .is_err()
+                    );
+                    page.send_modify(|limit| limit.rows = 5);
+                }
+                QueryEvent::Limited(5) => {
+                    assert_eq!(rows.len(), 5);
+                    page.send_modify(|limit| limit.drain = true);
+                }
+                _ => {}
+            }
+        }
+        let ids: Vec<_> = rows
+            .into_iter()
+            .map(|row| row.into_iter().next().unwrap())
+            .collect();
+        assert_eq!(ids, (1..=5).map(Cell::UInt).collect::<Vec<_>>());
+    }
+    let count = query(&mut conn, "SELECT @dolphin_page_hits", 1)
+        .await
+        .unwrap();
+    assert!(
+        count.contains(&QueryEvent::Rows(vec![vec![Cell::Int(7)]])),
+        "{count:?}"
+    );
+}

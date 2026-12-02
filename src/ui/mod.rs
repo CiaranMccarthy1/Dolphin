@@ -3,6 +3,7 @@
 mod browser;
 mod connections;
 mod editor;
+mod results;
 mod session;
 
 use std::time::{Duration, Instant};
@@ -18,6 +19,9 @@ pub struct Dolphin {
     app: App,
     dialog: Option<Dialog>,
     frames: FrameTimes,
+    grid_times: FrameTimes,
+    grid_frame: results::GridFrame,
+    grid_scroll: Option<(usize, Instant)>,
     browser: browser::BrowserView,
     editor_view: editor::EditorView,
     welcome: bool,
@@ -33,6 +37,9 @@ impl Dolphin {
             app: App::new(cc.egui_ctx.clone(), runtime, done),
             dialog: None,
             frames: FrameTimes::default(),
+            grid_times: FrameTimes::default(),
+            grid_frame: results::GridFrame::default(),
+            grid_scroll: None,
             browser: browser::BrowserView::default(),
             editor_view: editor::EditorView::default(),
             welcome: false,
@@ -64,6 +71,9 @@ impl eframe::App for Dolphin {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start =
             tracing::enabled!(target: "dolphin::frames", tracing::Level::DEBUG).then(Instant::now);
+        let grid_start = tracing::enabled!(target: "dolphin::grid_frames", tracing::Level::DEBUG)
+            .then(Instant::now);
+        self.grid_frame = results::GridFrame::default();
         if self.app.update(ui.ctx()) {
             self.dialog = None;
         }
@@ -178,7 +188,23 @@ impl eframe::App for Dolphin {
             if running {
                 ui.ctx().request_repaint();
             }
-            self.frames.record(started, running, &mut self.app);
+            self.frames.record(started, running, None, &mut self.app);
+        }
+        if let Some(started) = grid_start {
+            if self.grid_frame.scrolled && self.grid_frame.rows > 0 {
+                self.grid_scroll = Some((self.grid_frame.rows, started));
+            }
+            if let Some((rows, last)) = self.grid_scroll {
+                let active = rows == self.grid_frame.rows
+                    && started.duration_since(last) < Duration::from_millis(250);
+                if active {
+                    ui.ctx().request_repaint();
+                } else {
+                    self.grid_scroll = None;
+                }
+                self.grid_times
+                    .record(started, active, Some(rows), &mut self.app);
+            }
         }
     }
 }
@@ -193,7 +219,7 @@ struct FrameTimes {
 }
 
 impl FrameTimes {
-    fn record(&mut self, start: Instant, running: bool, app: &mut App) {
+    fn record(&mut self, start: Instant, running: bool, grid_rows: Option<usize>, app: &mut App) {
         if running {
             if let Some(last) = self.last.replace(start) {
                 let delta = start - last;
@@ -206,6 +232,7 @@ impl FrameTimes {
             let frames = std::mem::take(self);
             if frames.frames != 0 {
                 app.dispatch(Command::FrameTimes {
+                    grid_rows,
                     frames: frames.frames,
                     mean_ms: frames.total.as_secs_f64() * 1_000.0 / frames.frames as f64,
                     max_ms: frames.max.as_secs_f64() * 1_000.0,

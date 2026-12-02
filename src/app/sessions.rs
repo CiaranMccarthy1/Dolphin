@@ -2,14 +2,15 @@ use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
-use tokio::sync::{mpsc::UnboundedReceiver, oneshot};
+use tokio::sync::{mpsc::UnboundedReceiver, oneshot, watch};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::db::{CancelOutcome, Cell, Column, DbBackend, MySql, QueryEvent};
+use crate::db::{CancelOutcome, DbBackend, MySql, PageLimit, QueryEvent};
 
 use super::browser::{self, Browser, Load, Metadata};
 use super::editor::Run;
+use super::results::{MAX_ROWS, QueryOutput};
 use super::{App, Command, EventSender, Notice, PasswordInput, Profile};
 
 pub(crate) enum SessionCommand {
@@ -17,7 +18,7 @@ pub(crate) enum SessionCommand {
         text: String,
         run: Run,
         schema: String,
-        row_limit: usize,
+        pages: watch::Sender<PageLimit>,
         cancel: oneshot::Receiver<()>,
     },
     Metadata(Load, oneshot::Receiver<()>),
@@ -41,17 +42,6 @@ pub(crate) enum SessionStatus {
     Closing,
 }
 
-#[derive(Default)]
-pub(crate) struct QueryOutput {
-    pub columns: Vec<Column>,
-    pub rows: Vec<Vec<Cell>>,
-    pub affected: u64,
-    pub warnings: u64,
-    pub limit: Option<usize>,
-    pub elapsed: Option<Duration>,
-    pub notice: Option<Notice>,
-}
-
 pub(crate) struct Session {
     pub profile: Profile,
     pub browser: Browser,
@@ -59,8 +49,10 @@ pub(crate) struct Session {
     pub output_tab: Option<Uuid>,
     pub row_limit: usize,
     pub started: Option<Instant>,
+    pub paused: bool,
     pub output: QueryOutput,
     cancel: Option<oneshot::Sender<()>>,
+    pages: Option<watch::Sender<PageLimit>>,
 }
 
 impl App {
@@ -86,6 +78,8 @@ impl App {
                 output_tab: None,
                 row_limit: 10_000,
                 started: None,
+                paused: false,
+                pages: None,
                 output: QueryOutput::default(),
                 cancel: None,
             });
@@ -114,16 +108,45 @@ impl App {
             let (send, cancel) = oneshot::channel();
             session.cancel = Some(send);
             session.started = Some(Instant::now());
-            session.output = QueryOutput::default();
+            session.output = QueryOutput {
+                id: Uuid::new_v4(),
+                ..QueryOutput::default()
+            };
+            session.paused = false;
+            let (pages, _) = watch::channel(PageLimit {
+                rows: session.row_limit,
+                drain: false,
+            });
+            session.pages = Some(pages.clone());
             session.output_tab = Some(tab_id);
             let request = SessionCommand::Execute {
                 text: tab.text.clone(),
                 schema: tab.schema.clone(),
                 run,
-                row_limit: session.row_limit,
+                pages,
                 cancel,
             };
             self.dispatch(Command::Session(id, request));
+        }
+    }
+
+    pub fn advance_result(&mut self, id: Uuid, drain: bool) {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.profile.id == id)
+            && session.paused
+            && let Some(pages) = &session.pages
+            && (drain || pages.borrow().rows < MAX_ROWS)
+        {
+            pages.send_modify(|page| {
+                if drain {
+                    page.drain = true;
+                } else {
+                    page.rows = (page.rows + session.row_limit).min(MAX_ROWS);
+                }
+            });
+            session.paused = false;
+            if !drain {
+                session.output.limit = None;
+            }
         }
     }
 
@@ -179,6 +202,8 @@ impl App {
                 session.status = SessionStatus::Lost(error);
                 session.cancel = None;
                 session.started = None;
+                session.paused = false;
+                session.pages = None;
                 if session.browser.loading() {
                     session
                         .browser
@@ -186,22 +211,22 @@ impl App {
                 }
             }
             SessionEvent::Metadata(result) => session.browser.finish(result),
-            SessionEvent::Query(event) => match event {
-                QueryEvent::Columns(columns) => {
-                    session.output.columns = columns;
-                    session.output.rows.clear();
+            SessionEvent::Query(event) => {
+                if matches!(event, QueryEvent::Limited(_)) {
+                    session.paused = session
+                        .pages
+                        .as_ref()
+                        .is_some_and(|pages| !pages.borrow().drain);
                 }
-                QueryEvent::Rows(mut rows) => session.output.rows.append(&mut rows),
-                QueryEvent::AffectedRows(affected) => session.output.affected += affected,
-                QueryEvent::Warnings(warnings) => session.output.warnings += u64::from(warnings),
-                QueryEvent::Limited(limit) => session.output.limit = Some(limit),
-                QueryEvent::Elapsed(elapsed) => session.output.elapsed = Some(elapsed),
-            },
+                session.output.receive(event);
+            }
             SessionEvent::QueryEnded { elapsed, notice } => {
                 session.output.elapsed.get_or_insert(elapsed);
                 session.output.notice = Some(notice);
                 session.cancel = None;
                 session.started = None;
+                session.paused = false;
+                session.pages = None;
             }
             _ => {}
         }
@@ -239,8 +264,8 @@ pub(super) async fn run(
     loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(SessionCommand::Execute { text, run, schema, row_limit, cancel }) => {
-                    let script = Script { statements: run.split(&text), schema, row_limit };
+                Some(SessionCommand::Execute { text, run, schema, pages, cancel }) => {
+                    let script = Script { statements: run.split(&text), schema, pages };
                     if let Some(error) = execute(id, &mut connection, &events, script, cancel).await {
                         events.session(id, SessionEvent::Lost(error)).await;
                         break;
@@ -287,7 +312,7 @@ pub(super) async fn run(
 struct Script {
     statements: Vec<String>,
     schema: String,
-    row_limit: usize,
+    pages: watch::Sender<PageLimit>,
 }
 
 async fn execute(
@@ -298,8 +323,8 @@ async fn execute(
     mut canceled: oneshot::Receiver<()>,
 ) -> Option<String> {
     let started = Instant::now();
-    let mut remaining = script.row_limit;
-    let mut limited = false;
+    let mut retained = 0;
+    let mut pages = script.pages.subscribe();
     let mut status = ("Query complete".into(), false, false);
     if script.statements.is_empty() {
         status.0 = "No SQL statement selected".into();
@@ -327,23 +352,11 @@ async fn execute(
             }
             let kill = connection.cancel(sql);
             let mut query = pin!(async {
-                let mut result = pin!(connection.execute(sql, remaining));
+                let mut result = pin!(connection.execute_paged(sql, retained, &mut pages));
                 while let Some(event) = result.try_next().await? {
                     match event {
-                        QueryEvent::Rows(ref rows) => remaining -= rows.len(),
+                        QueryEvent::Rows(ref rows) => retained += rows.len(),
                         QueryEvent::Elapsed(_) => continue,
-                        QueryEvent::Limited(_) => {
-                            if !limited {
-                                limited = true;
-                                events
-                                    .session(
-                                        id,
-                                        SessionEvent::Query(QueryEvent::Limited(script.row_limit)),
-                                    )
-                                    .await;
-                            }
-                            continue;
-                        }
                         _ => {}
                     }
                     events.session(id, SessionEvent::Query(event)).await;
@@ -362,6 +375,7 @@ async fn execute(
                         if outcome == CancelOutcome::Disconnected {
                             return Ok(outcome);
                         }
+                        script.pages.send_modify(|page| page.drain = true);
                         match query.await {
                             Err(error) if error.connection_lost() => Err(error),
                             _ => Ok(outcome),
