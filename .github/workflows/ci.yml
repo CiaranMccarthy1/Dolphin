@@ -1,0 +1,18 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libgl1-mesa-dev libwayland-dev libxkbcommon-dev
+      - run: make check

@@ -1,0 +1,43 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: dolphin
+      MYSQL_USER: dolphin
+      MYSQL_PASSWORD: dolphin
+      MYSQL_ROOT_PASSWORD: dolphin-root
+    ports:
+      - "127.0.0.1:3307:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./docker/seed.sql:/docker-entrypoint-initdb.d/01-seed.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, 'mysql --protocol=TCP -h 127.0.0.1 -u "$$MYSQL_USER" -p"$$MYSQL_PASSWORD" "$$MYSQL_DATABASE" -e "SELECT id FROM column_types LIMIT 1"']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  mariadb:
+    image: mariadb:11.4
+    environment:
+      MARIADB_DATABASE: dolphin
+      MARIADB_USER: dolphin
+      MARIADB_PASSWORD: dolphin
+      MARIADB_ROOT_PASSWORD: dolphin-root
+    ports:
+      - "127.0.0.1:3308:3306"
+    volumes:
+      - mariadb-data:/var/lib/mysql
+      - ./docker/seed.sql:/docker-entrypoint-initdb.d/01-seed.sql:ro
+      - ./docker/mariadb-types.sql:/docker-entrypoint-initdb.d/02-mariadb-types.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, 'mariadb --protocol=TCP -h 127.0.0.1 -u "$$MARIADB_USER" -p"$$MARIADB_PASSWORD" "$$MARIADB_DATABASE" -e "SELECT id FROM column_types LIMIT 1"']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+volumes:
+  mysql-data:
+  mariadb-data:
