@@ -22,6 +22,12 @@ Profiles live in `~/.config/dolphin/connections.toml` (or `$XDG_CONFIG_HOME/dolp
 
 The default SSL mode, `PREFERRED`, uses TLS when the server supports it. `REQUIRED` requires TLS, and `VERIFY_IDENTITY` also checks the server's certificate and hostname against the system trust store.
 
+## Sessions and SQL debug panel
+
+Double-click a saved connection name or choose **Connect**. Each connected profile has its own session in the sidebar. Use **Run** to execute the SQL in its debug panel and **Cancel query** to interrupt it. Dolphin closes the connection when canceling a possible batch or when it cannot confirm server-side cancellation. Idle sessions are pinged every five seconds. A lost session offers **Reconnect**, which starts a fresh session without rerunning SQL.
+
+The debug panel shows a preview of the latest result set and reports affected rows, warning counts, and elapsed time. The row limit starts at 10,000 per execution and is editable in the panel. `RUST_LOG=dolphin::frames=debug cargo run --locked` logs frame timing while queries run.
+
 ## Test databases
 
 With Docker and the Compose plugin, run `docker compose up --wait` (or `make db-up`). Both databases listen on loopback and use the local fixture credentials `dolphin` / `dolphin` and schema `dolphin`.

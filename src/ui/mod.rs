@@ -1,17 +1,21 @@
 //! Native egui views.
 
 mod connections;
+mod session;
+
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tokio::runtime::Handle;
 
-use crate::app::{Activity, App, Profile};
+use crate::app::{Activity, App, Command, PasswordStore, Profile, SessionStatus};
 
-use connections::{Dialog, show_notice};
+use connections::{Action, Dialog, show_notice};
 
 pub struct Dolphin {
     app: App,
     dialog: Option<Dialog>,
+    frames: FrameTimes,
 }
 
 impl Dolphin {
@@ -19,18 +23,50 @@ impl Dolphin {
         Self {
             app: App::new(cc.egui_ctx.clone(), runtime),
             dialog: None,
+            frames: FrameTimes::default(),
+        }
+    }
+
+    fn connect(&mut self, profile: Profile) {
+        if let Some(session) = self
+            .app
+            .sessions
+            .iter()
+            .find(|session| session.profile.id == profile.id)
+            && !matches!(session.status, SessionStatus::Lost(_))
+        {
+            self.app.selected = Some(profile.id);
+        } else if profile
+            .credential
+            .is_some_and(|credential| credential.store == PasswordStore::EncryptedFile)
+        {
+            self.dialog = Some(Dialog::Unlock(profile, Default::default()));
+        } else {
+            self.app.open(profile, Default::default());
         }
     }
 }
 
 impl eframe::App for Dolphin {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.app.update() {
+        let frame_start =
+            tracing::enabled!(target: "dolphin::frames", tracing::Level::DEBUG).then(Instant::now);
+        if self.app.update(ui.ctx()) {
             self.dialog = None;
         }
 
         egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.label("Disconnected");
+            let connected = self
+                .app
+                .sessions
+                .iter()
+                .filter(|session| session.status == SessionStatus::Connected)
+                .count();
+            if connected == 0 {
+                ui.label("Disconnected");
+            } else {
+                ui.label(format!("{connected} connected"));
+            }
         });
         egui::Panel::left("connections")
             .default_size(220.0)
@@ -38,27 +74,69 @@ impl eframe::App for Dolphin {
             .show(ui, |ui| {
                 ui.heading("Connections");
                 if ui
+                    .selectable_label(self.app.selected.is_none(), "Saved connections")
+                    .clicked()
+                {
+                    self.app.selected = None;
+                }
+                if ui
                     .add_enabled(self.app.ready, egui::Button::new("New connection"))
                     .clicked()
                 {
                     self.app.notice = None;
                     self.dialog = Some(Dialog::edit("New connection", Profile::default()));
                 }
+                if !self.app.sessions.is_empty() {
+                    ui.separator();
+                    for session in &self.app.sessions {
+                        if session::sidebar(
+                            ui,
+                            session,
+                            self.app.selected == Some(session.profile.id),
+                        ) {
+                            self.app.selected = Some(session.profile.id);
+                        }
+                    }
+                }
             });
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.dialog.is_none() {
+                show_notice(ui, self.app.notice.as_ref());
+            }
+            if let Some(id) = self.app.selected
+                && let Some(session) = self
+                    .app
+                    .sessions
+                    .iter_mut()
+                    .find(|session| session.profile.id == id)
+            {
+                let saved = self.app.profiles.iter().find(|profile| profile.id == id);
+                match session::panel(ui, session, saved.is_some()) {
+                    Some(session::Action::Run) => self.app.execute(id),
+                    Some(session::Action::Cancel) => self.app.cancel(id),
+                    Some(session::Action::Disconnect) => self.app.disconnect(id),
+                    Some(session::Action::Reconnect) => {
+                        if let Some(profile) = saved.cloned() {
+                            self.connect(profile);
+                        }
+                    }
+                    None => {}
+                }
+                return;
+            }
+
             ui.heading("Saved connections");
             if matches!(self.app.activity, Some(Activity::Loading)) {
                 ui.spinner();
             } else if self.app.ready && self.app.profiles.is_empty() {
                 ui.label("No saved connections");
             }
-            if self.dialog.is_none() {
-                show_notice(ui, self.app.notice.as_ref());
-            }
-
-            if let Some(dialog) = connections::list(ui, &self.app.profiles) {
+            if let Some(action) = connections::list(ui, &self.app.profiles) {
                 self.app.notice = None;
-                self.dialog = Some(dialog);
+                match action {
+                    Action::Manage(dialog) => self.dialog = Some(dialog),
+                    Action::Connect(profile) => self.connect(profile),
+                }
             }
         });
 
@@ -67,6 +145,51 @@ impl eframe::App for Dolphin {
         {
             self.dialog = None;
             self.app.notice = None;
+        }
+
+        let running = self
+            .app
+            .sessions
+            .iter()
+            .any(|session| session.started.is_some());
+        if let Some(started) = frame_start {
+            if running {
+                ui.ctx().request_repaint();
+            }
+            self.frames.record(started, running, &mut self.app);
+        }
+    }
+}
+
+#[derive(Default)]
+struct FrameTimes {
+    last: Option<Instant>,
+    frames: u64,
+    total: Duration,
+    max: Duration,
+    ui_max: Duration,
+}
+
+impl FrameTimes {
+    fn record(&mut self, start: Instant, running: bool, app: &mut App) {
+        if running {
+            if let Some(last) = self.last.replace(start) {
+                let delta = start - last;
+                self.frames += 1;
+                self.total += delta;
+                self.max = self.max.max(delta);
+                self.ui_max = self.ui_max.max(start.elapsed());
+            }
+        } else if self.last.is_some() {
+            let frames = std::mem::take(self);
+            if frames.frames != 0 {
+                app.dispatch(Command::FrameTimes {
+                    frames: frames.frames,
+                    mean_ms: frames.total.as_secs_f64() * 1_000.0 / frames.frames as f64,
+                    max_ms: frames.max.as_secs_f64() * 1_000.0,
+                    ui_max_ms: frames.ui_max.as_secs_f64() * 1_000.0,
+                });
+            }
         }
     }
 }

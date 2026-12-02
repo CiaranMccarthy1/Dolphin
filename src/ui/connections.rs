@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use eframe::egui;
+use zeroize::Zeroizing;
 
 use crate::app::{Activity, App, Command, Notice, PasswordInput, PasswordStore, Profile, SslMode};
 
@@ -11,6 +12,12 @@ pub(super) enum Dialog {
         input: PasswordInput,
     },
     Delete(Profile),
+    Unlock(Profile, Zeroizing<String>),
+}
+
+pub(super) enum Action {
+    Manage(Dialog),
+    Connect(Profile),
 }
 
 impl Dialog {
@@ -69,6 +76,24 @@ impl Dialog {
                         });
                     });
                 }
+                Self::Unlock(profile, passphrase) => {
+                    ui.heading(format!("Unlock {}", profile.name));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut **passphrase)
+                            .password(true)
+                            .hint_text("File passphrase"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!passphrase.is_empty(), egui::Button::new("Connect"))
+                            .clicked()
+                        {
+                            app.open(profile.clone(), std::mem::take(passphrase));
+                            close = true;
+                        }
+                        close |= ui.button("Cancel").clicked();
+                    });
+                }
             }
             close
         });
@@ -76,7 +101,7 @@ impl Dialog {
     }
 }
 
-pub(super) fn list(ui: &mut egui::Ui, profiles: &[Profile]) -> Option<Dialog> {
+pub(super) fn list(ui: &mut egui::Ui, profiles: &[Profile]) -> Option<Action> {
     egui::ScrollArea::vertical()
         .show(ui, |ui| {
             let mut dialog = None;
@@ -91,21 +116,39 @@ pub(super) fn list(ui: &mut egui::Ui, profiles: &[Profile]) -> Option<Dialog> {
                         ),
                         "●",
                     );
-                    ui.strong(&profile.name);
+                    if ui
+                        .add(
+                            egui::Label::new(egui::RichText::new(&profile.name).strong())
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text("Double-click to connect")
+                        .double_clicked()
+                    {
+                        dialog = Some(Action::Connect(profile.clone()));
+                    }
                 });
                 ui.label(format!(
                     "{} · {}:{}",
                     profile.user, profile.host, profile.port
                 ));
                 ui.horizontal(|ui| {
+                    if ui.button("Connect").clicked() {
+                        dialog = Some(Action::Connect(profile.clone()));
+                    }
                     if ui.button("Edit").clicked() {
-                        dialog = Some(Dialog::edit("Edit connection", profile.clone()));
+                        dialog = Some(Action::Manage(Dialog::edit(
+                            "Edit connection",
+                            profile.clone(),
+                        )));
                     }
                     if ui.button("Duplicate").clicked() {
-                        dialog = Some(Dialog::edit("Duplicate connection", profile.duplicate()));
+                        dialog = Some(Action::Manage(Dialog::edit(
+                            "Duplicate connection",
+                            profile.duplicate(),
+                        )));
                     }
                     if ui.button("Delete").clicked() {
-                        dialog = Some(Dialog::Delete(profile.clone()));
+                        dialog = Some(Action::Manage(Dialog::Delete(profile.clone())));
                     }
                 });
             }

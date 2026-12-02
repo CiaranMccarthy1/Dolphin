@@ -7,12 +7,15 @@ license = "MIT"
 [dependencies]
 age = { version = "0.13", default-features = false }
 anyhow = "1"
+async-stream = "0.3"
 directories = "6"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+futures-util = "0.3"
 keyring = "4"
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 percent-encoding = "2"
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
-sqlx = { version = "0.9", default-features = false, features = ["mysql-rsa", "runtime-tokio", "tls-rustls-ring-native-roots"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
