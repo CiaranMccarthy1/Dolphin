@@ -67,3 +67,24 @@ catalog and clears the column cache for that session.
 Set `RUST_LOG=dolphin::catalog=debug` to see catalog and column fetches. The
 Compose seed includes a view, routine, trigger, and disabled event for testing
 the browser. Existing fixture volumes retain their original seed.
+
+## SQL editor
+
+Open a connection or choose **SQL editor** in the sidebar. Use **+ Tab** to open
+another draft, choose **Rename tab** to name it, and use **Reopen tab** to
+recover a closed draft. Each draft remembers its connection and default schema.
+A blank schema uses the connection's current schema. Tabs on the same connection
+share its server session.
+
+- **Ctrl+Enter** runs the statement at the caret.
+- **Ctrl+Shift+Enter** or **F5** runs the selection, or the whole script with no selection.
+- **Ctrl+F** finds literal text, **Ctrl+H** opens replace, and **Ctrl+/** toggles line comments.
+
+The editor understands MySQL-style quoting, comments, and `DELIMITER` directives.
+It uses the default MySQL backslash escape rules. A script stops on the first
+error or cancellation. The current preview shows the latest row set.
+
+Drafts autosave to `$XDG_STATE_HOME/dolphin/editor.json`
+(`~/.local/state/dolphin/editor.json` by default), including unsaved SQL and
+closed tabs. The state file is restricted to its owner and contains SQL text as typed.
+Connection credentials remain in the configured password store.

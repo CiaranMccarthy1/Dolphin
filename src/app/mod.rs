@@ -1,6 +1,7 @@
 //! Application state and the UI/backend message boundary.
 
 pub(crate) mod browser;
+pub(crate) mod editor;
 mod sessions;
 
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::db::{DbBackend, MySql};
-use crate::storage::Storage;
+use crate::storage::{Storage, Workspace};
 
 pub(crate) use crate::db::Cell;
 pub(crate) use crate::storage::{PasswordInput, PasswordStore, Profile, SslMode};
@@ -22,6 +23,7 @@ pub(crate) use sessions::{Session, SessionStatus};
 use sessions::{SessionCommand, SessionEvent};
 
 pub(crate) enum Command {
+    SaveEditor(u64, Workspace),
     Save(Profile, PasswordInput),
     Delete(Uuid),
     Test(Profile, PasswordInput, oneshot::Receiver<()>),
@@ -36,6 +38,8 @@ pub(crate) enum Command {
 }
 
 enum Event {
+    EditorLoaded(Result<Workspace>),
+    EditorSaved(u64, Result<()>),
     Loaded(Result<Vec<Profile>>),
     Changed(Result<(Vec<Profile>, Option<String>)>),
     Tested(Result<Duration>),
@@ -65,13 +69,23 @@ pub(crate) struct App {
     pub ready: bool,
     pub sessions: Vec<Session>,
     pub selected: Option<Uuid>,
+    pub editor: Workspace,
+    pub editor_loaded: bool,
+    pub editor_notice: Option<String>,
+    pub editor_revision: u64,
+    pub editor_saved: u64,
+    pub editor_due: Option<Instant>,
+    pub draft_changes: HashMap<Uuid, u64>,
 }
 
 impl App {
-    pub fn new(ctx: egui::Context, runtime: &Handle) -> Self {
+    pub fn new(ctx: egui::Context, runtime: &Handle, done: oneshot::Sender<()>) -> Self {
         let (commands, requests) = mpsc::unbounded_channel();
         let (events, responses) = mpsc::channel(16);
-        runtime.spawn(worker(requests, EventSender { ctx, events }));
+        runtime.spawn(async move {
+            worker(requests, EventSender { ctx, events }).await;
+            let _ = done.send(());
+        });
         Self {
             commands,
             events: responses,
@@ -82,6 +96,13 @@ impl App {
             ready: false,
             sessions: Vec::new(),
             selected: None,
+            editor: Workspace::default(),
+            editor_loaded: false,
+            editor_notice: None,
+            editor_revision: 0,
+            editor_saved: 0,
+            editor_due: None,
+            draft_changes: HashMap::new(),
         }
     }
 
@@ -102,7 +123,10 @@ impl App {
             Command::Save(..) => Activity::Saving,
             Command::Delete(..) => Activity::Deleting,
             Command::Test(..) => Activity::Testing(Instant::now()),
-            Command::Open(..) | Command::Session(..) | Command::FrameTimes { .. } => {
+            Command::Open(..)
+            | Command::Session(..)
+            | Command::FrameTimes { .. }
+            | Command::SaveEditor(..) => {
                 if self.commands.send(command).is_err() {
                     self.worker_stopped();
                 }
@@ -124,9 +148,31 @@ impl App {
     }
 
     pub fn update(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(due) = self.editor_due {
+            if Instant::now() >= due {
+                self.persist_editor();
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+            }
+        }
         let mut close_dialog = false;
         for _ in 0..16 {
             match self.events.try_recv() {
+                Ok(Event::EditorLoaded(Ok(workspace))) => {
+                    self.editor = workspace;
+                    self.editor_loaded = true;
+                }
+                Ok(Event::EditorLoaded(Err(error))) => {
+                    self.editor_notice = Some(format!("{error:#}"))
+                }
+                Ok(Event::EditorSaved(revision, result)) => match result {
+                    Ok(()) => {
+                        self.editor_saved = revision;
+                        self.draft_changes.retain(|_, changed| *changed > revision);
+                        self.editor_notice = None;
+                    }
+                    Err(error) => self.editor_notice = Some(format!("{error:#}")),
+                },
                 Ok(Event::Session(id, event)) => self.update_session(id, event),
                 Ok(event) => close_dialog |= self.update_profiles(event),
                 Err(mpsc::error::TryRecvError::Disconnected) if self.activity.take().is_some() => {
@@ -176,13 +222,22 @@ impl App {
             Event::Loaded(Err(error)) | Event::Changed(Err(error)) | Event::Tested(Err(error)) => {
                 error
             }
-            Event::Session(..) => return false,
+            Event::Session(..) | Event::EditorLoaded(..) | Event::EditorSaved(..) => return false,
         };
         self.notice = Some(Notice {
             text: format!("{error:#}"),
             error: true,
         });
         false
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.editor_saved < self.editor_revision {
+            self.editor_due = Some(Instant::now());
+            self.persist_editor();
+        }
     }
 }
 
@@ -215,10 +270,22 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
     events
         .send(Event::Loaded(Ok(storage.profiles().to_vec())))
         .await;
+    events
+        .send(Event::EditorLoaded(tokio::task::block_in_place(|| {
+            storage.load_editor()
+        })))
+        .await;
     let mut sessions = HashMap::<Uuid, UnboundedSender<SessionCommand>>::new();
 
     while let Some(command) = commands.recv().await {
         let event = match command {
+            Command::SaveEditor(revision, workspace) => {
+                let result = tokio::task::block_in_place(|| storage.save_editor(&workspace));
+                if result.is_err() && events.events.is_closed() {
+                    tracing::error!("Could not save the editor workspace on exit");
+                }
+                Event::EditorSaved(revision, result)
+            }
             Command::Save(profile, input) => Event::Changed(tokio::task::block_in_place(|| {
                 MySql::connection_url(&profile)?;
                 let warning = storage.save(profile, &input)?;

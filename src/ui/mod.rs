@@ -2,6 +2,7 @@
 
 mod browser;
 mod connections;
+mod editor;
 mod session;
 
 use std::time::{Duration, Instant};
@@ -18,19 +19,28 @@ pub struct Dolphin {
     dialog: Option<Dialog>,
     frames: FrameTimes,
     browser: browser::BrowserView,
+    editor_view: editor::EditorView,
+    welcome: bool,
 }
 
 impl Dolphin {
-    pub fn new(cc: &eframe::CreationContext<'_>, runtime: &Handle) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        runtime: &Handle,
+        done: tokio::sync::oneshot::Sender<()>,
+    ) -> Self {
         Self {
-            app: App::new(cc.egui_ctx.clone(), runtime),
+            app: App::new(cc.egui_ctx.clone(), runtime, done),
             dialog: None,
             frames: FrameTimes::default(),
             browser: browser::BrowserView::default(),
+            editor_view: editor::EditorView::default(),
+            welcome: false,
         }
     }
 
     fn connect(&mut self, profile: Profile) {
+        self.open_workspace(profile.id);
         if let Some(session) = self
             .app
             .sessions
@@ -77,9 +87,13 @@ impl eframe::App for Dolphin {
             .show(ui, |ui| {
                 ui.heading("Connections");
                 if ui
-                    .selectable_label(self.app.selected.is_none(), "Saved connections")
+                    .selectable_label(
+                        self.welcome || self.app.editor.active.is_none(),
+                        "Saved connections",
+                    )
                     .clicked()
                 {
+                    self.welcome = true;
                     self.app.selected = None;
                 }
                 if ui
@@ -89,16 +103,23 @@ impl eframe::App for Dolphin {
                     self.app.notice = None;
                     self.dialog = Some(Dialog::edit("New connection", Profile::default()));
                 }
+                if ui.button("SQL editor").clicked() {
+                    self.welcome = false;
+                    if let Some(id) = self.app.editor.active {
+                        self.app.select_tab(id);
+                    }
+                }
                 if !self.app.sessions.is_empty() {
                     ui.separator();
                 }
                 let selected = self.app.selected;
                 let count = self.app.sessions.len();
                 let mut load = None;
+                let mut open = None;
                 for (index, session) in self.app.sessions.iter_mut().enumerate() {
                     let id = session.profile.id;
                     if session::sidebar(ui, session, selected == Some(id)) {
-                        self.app.selected = Some(id);
+                        open = Some(id);
                     }
                     if selected == Some(id) {
                         let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
@@ -108,6 +129,9 @@ impl eframe::App for Dolphin {
                         }
                     }
                 }
+                if let Some(id) = open {
+                    self.open_workspace(id);
+                }
                 if let Some((id, request)) = load {
                     self.app.load_metadata(id, request);
                 }
@@ -116,26 +140,11 @@ impl eframe::App for Dolphin {
             if self.dialog.is_none() {
                 show_notice(ui, self.app.notice.as_ref());
             }
-            if let Some(id) = self.app.selected
-                && let Some(session) = self
-                    .app
-                    .sessions
-                    .iter_mut()
-                    .find(|session| session.profile.id == id)
-            {
-                let saved = self.app.profiles.iter().find(|profile| profile.id == id);
-                match session::panel(ui, session, saved.is_some()) {
-                    Some(session::Action::Run) => self.app.execute(id),
-                    Some(session::Action::Cancel) => self.app.cancel(id),
-                    Some(session::Action::Disconnect) => self.app.disconnect(id),
-                    Some(session::Action::Reconnect) => {
-                        if let Some(profile) = saved.cloned() {
-                            self.connect(profile);
-                        }
-                    }
-                    None => {}
+            if !self.welcome {
+                self.editor_panel(ui);
+                if self.app.editor.active.is_some() {
+                    return;
                 }
-                return;
             }
 
             ui.heading("Saved connections");

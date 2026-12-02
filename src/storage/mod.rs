@@ -1,5 +1,6 @@
 //! Persistence for configuration, history, and secrets.
 
+mod editor;
 mod profile;
 mod secrets;
 
@@ -15,6 +16,7 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+pub(crate) use editor::{Draft, Workspace};
 pub(crate) use profile::{Credential, PasswordInput, PasswordStore};
 pub use profile::{Profile, SslMode};
 
@@ -25,6 +27,7 @@ struct Connections {
 
 pub(crate) struct Storage {
     directory: PathBuf,
+    editor_directory: PathBuf,
     connections: Connections,
     _lock: File,
 }
@@ -32,7 +35,12 @@ pub(crate) struct Storage {
 impl Storage {
     pub fn open() -> Result<Self> {
         let paths = BaseDirs::new().context("Could not find the user config directory")?;
-        Self::open_at(paths.config_dir().join("dolphin"))
+        let mut storage = Self::open_at(paths.config_dir().join("dolphin"))?;
+        storage.editor_directory = paths
+            .state_dir()
+            .unwrap_or_else(|| paths.data_local_dir())
+            .join("dolphin");
+        Ok(storage)
     }
 
     fn open_at(directory: PathBuf) -> Result<Self> {
@@ -60,6 +68,7 @@ impl Storage {
         };
 
         Ok(Self {
+            editor_directory: directory.join("state"),
             directory,
             connections,
             _lock: lock,

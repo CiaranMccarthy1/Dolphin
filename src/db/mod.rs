@@ -36,6 +36,11 @@ pub trait DbBackend: Sized + Send {
         }
     }
 
+    fn use_schema(
+        &mut self,
+        schema: &str,
+    ) -> impl Future<Output = Result<(), Self::ConnectionError>> + Send;
+
     fn catalog(&mut self) -> impl Future<Output = Result<Catalog, Self::ConnectionError>> + Send;
 
     fn columns(

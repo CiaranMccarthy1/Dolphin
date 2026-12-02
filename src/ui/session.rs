@@ -5,7 +5,6 @@ use crate::app::{Cell, Session, SessionStatus};
 use super::connections::show_notice;
 
 pub(super) enum Action {
-    Run,
     Cancel,
     Disconnect,
     Reconnect,
@@ -29,10 +28,15 @@ pub(super) fn sidebar(ui: &mut egui::Ui, session: &Session, selected: bool) -> b
     .inner
 }
 
-pub(super) fn panel(ui: &mut egui::Ui, session: &mut Session, saved: bool) -> Option<Action> {
+pub(super) fn panel(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    tab: uuid::Uuid,
+    saved: bool,
+) -> Option<Action> {
     let mut action = None;
     ui.horizontal(|ui| {
-        ui.heading(&session.profile.name);
+        ui.label(&session.profile.name);
         let label = if matches!(session.status, SessionStatus::Lost(_)) {
             "Close"
         } else {
@@ -68,27 +72,7 @@ pub(super) fn panel(ui: &mut egui::Ui, session: &mut Session, saved: bool) -> Op
         SessionStatus::Connected => {}
     }
 
-    ui.separator();
-    ui.heading("SQL debug panel");
-    ui.add(
-        egui::TextEdit::multiline(&mut session.sql)
-            .code_editor()
-            .desired_rows(3)
-            .desired_width(f32::INFINITY),
-    );
     ui.horizontal_wrapped(|ui| {
-        let ready = session.status == SessionStatus::Connected
-            && session.started.is_none()
-            && !session.browser.loading();
-        if ui
-            .add_enabled(
-                ready && !session.sql.trim().is_empty(),
-                egui::Button::new("Run"),
-            )
-            .clicked()
-        {
-            action = Some(Action::Run);
-        }
         ui.label("Row limit");
         ui.add_enabled(
             session.started.is_none(),
@@ -103,10 +87,15 @@ pub(super) fn panel(ui: &mut egui::Ui, session: &mut Session, saved: bool) -> Op
             if ui.button("Cancel query").clicked() {
                 action = Some(Action::Cancel);
             }
-        } else if let Some(elapsed) = session.output.elapsed {
+        } else if session.output_tab == Some(tab)
+            && let Some(elapsed) = session.output.elapsed
+        {
             ui.label(format!("Elapsed {:.1} ms", elapsed.as_secs_f64() * 1000.0));
         }
     });
+    if session.output_tab != Some(tab) {
+        return action;
+    }
     show_notice(ui, session.output.notice.as_ref());
 
     if let Some(limit) = session.output.limit {
@@ -124,29 +113,31 @@ pub(super) fn panel(ui: &mut egui::Ui, session: &mut Session, saved: bool) -> Op
     if !session.output.columns.is_empty() {
         let count = session.output.rows.len();
         ui.label(format!("Latest result · {count} rows"));
-        egui::ScrollArea::both().show(ui, |ui| {
-            let columns = session
-                .output
-                .columns
-                .iter()
-                .take(12)
-                .map(|column| clip(&column.name))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            ui.strong(columns);
-            for row in session.output.rows.iter().take(24) {
-                ui.monospace(
-                    row.iter()
-                        .take(12)
-                        .map(cell)
-                        .collect::<Vec<_>>()
-                        .join(" | "),
-                );
-            }
-            if count > 24 || session.output.columns.len() > 12 {
-                ui.label("Preview shows up to 24 rows and 12 columns");
-            }
-        });
+        egui::ScrollArea::both()
+            .id_salt("result-preview")
+            .show(ui, |ui| {
+                let columns = session
+                    .output
+                    .columns
+                    .iter()
+                    .take(12)
+                    .map(|column| clip(&column.name))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                ui.strong(columns);
+                for row in session.output.rows.iter().take(24) {
+                    ui.monospace(
+                        row.iter()
+                            .take(12)
+                            .map(cell)
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                    );
+                }
+                if count > 24 || session.output.columns.len() > 12 {
+                    ui.label("Preview shows up to 24 rows and 12 columns");
+                }
+            });
     }
     action
 }

@@ -9,11 +9,14 @@ use zeroize::Zeroizing;
 use crate::db::{CancelOutcome, Cell, Column, DbBackend, MySql, QueryEvent};
 
 use super::browser::{self, Browser, Load, Metadata};
+use super::editor::Run;
 use super::{App, Command, EventSender, Notice, PasswordInput, Profile};
 
 pub(crate) enum SessionCommand {
     Execute {
-        sql: String,
+        text: String,
+        run: Run,
+        schema: String,
         row_limit: usize,
         cancel: oneshot::Receiver<()>,
     },
@@ -53,7 +56,7 @@ pub(crate) struct Session {
     pub profile: Profile,
     pub browser: Browser,
     pub status: SessionStatus,
-    pub sql: String,
+    pub output_tab: Option<Uuid>,
     pub row_limit: usize,
     pub started: Option<Instant>,
     pub output: QueryOutput,
@@ -80,7 +83,7 @@ impl App {
                 profile: profile.clone(),
                 browser: Browser::default(),
                 status: SessionStatus::Connecting,
-                sql: "SELECT 1".into(),
+                output_tab: None,
                 row_limit: 10_000,
                 started: None,
                 output: QueryOutput::default(),
@@ -96,22 +99,27 @@ impl App {
         ));
     }
 
-    pub fn execute(&mut self, id: Uuid) {
-        if let Some(session) = self
-            .sessions
-            .iter_mut()
-            .find(|session| session.profile.id == id)
+    pub fn execute(&mut self, tab_id: Uuid, run: Run) {
+        if let Some(tab) = self.editor.tabs.iter().find(|tab| tab.id == tab_id)
+            && let Some(id) = tab.profile
+            && let Some(session) = self
+                .sessions
+                .iter_mut()
+                .find(|session| session.profile.id == id)
             && session.status == SessionStatus::Connected
             && session.started.is_none()
             && !session.browser.loading()
-            && !session.sql.trim().is_empty()
+            && !tab.text.trim().is_empty()
         {
             let (send, cancel) = oneshot::channel();
             session.cancel = Some(send);
             session.started = Some(Instant::now());
             session.output = QueryOutput::default();
+            session.output_tab = Some(tab_id);
             let request = SessionCommand::Execute {
-                sql: session.sql.clone(),
+                text: tab.text.clone(),
+                schema: tab.schema.clone(),
+                run,
                 row_limit: session.row_limit,
                 cancel,
             };
@@ -231,8 +239,9 @@ pub(super) async fn run(
     loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(SessionCommand::Execute { sql, row_limit, cancel }) => {
-                    if let Some(error) = execute(id, &mut connection, &events, &sql, row_limit, cancel).await {
+                Some(SessionCommand::Execute { text, run, schema, row_limit, cancel }) => {
+                    let script = Script { statements: run.split(&text), schema, row_limit };
+                    if let Some(error) = execute(id, &mut connection, &events, script, cancel).await {
                         events.session(id, SessionEvent::Lost(error)).await;
                         break;
                     }
@@ -275,48 +284,102 @@ pub(super) async fn run(
     }
 }
 
+struct Script {
+    statements: Vec<String>,
+    schema: String,
+    row_limit: usize,
+}
+
 async fn execute(
     id: Uuid,
     connection: &mut MySql,
     events: &EventSender,
-    sql: &str,
-    row_limit: usize,
-    canceled: oneshot::Receiver<()>,
+    script: Script,
+    mut canceled: oneshot::Receiver<()>,
 ) -> Option<String> {
     let started = Instant::now();
-    let kill = connection.cancel(sql);
-    let mut query = pin!(async {
-        let mut result = pin!(connection.execute(sql, row_limit));
-        while let Some(event) = result.try_next().await? {
-            events.session(id, SessionEvent::Query(event)).await;
-        }
-        Ok::<_, crate::db::ConnectError>(())
-    });
-    let (text, error, lost) = tokio::select! {
-        biased;
-        result = &mut query => match result {
-            Ok(()) => ("Query complete".into(), false, false),
-            Err(error) => (error.to_string(), true, error.connection_lost()),
-        },
-        _ = canceled => {
-            let stopped = tokio::time::timeout(Duration::from_secs(5), async {
-                let outcome = kill.await?;
-                if outcome == CancelOutcome::Disconnected {
-                    return Ok(outcome);
+    let mut remaining = script.row_limit;
+    let mut limited = false;
+    let mut status = ("Query complete".into(), false, false);
+    if script.statements.is_empty() {
+        status.0 = "No SQL statement selected".into();
+    } else if !script.schema.is_empty() {
+        status = tokio::select! {
+            result = connection.use_schema(&script.schema) => match result {
+                Ok(()) => status,
+                Err(error) => {
+                    let lost = error.connection_lost() || matches!(error, crate::db::ConnectError::Timeout(_));
+                    (error.to_string(), true, lost)
                 }
-                match query.await {
-                    Err(error) if error.connection_lost() => Err(error),
-                    _ => Ok(outcome),
-                }
-            }).await;
-            match stopped {
-                Ok(Ok(CancelOutcome::Interrupted)) => ("Query canceled".into(), false, false),
-                Ok(Ok(CancelOutcome::Disconnected)) => ("Query canceled. The batch connection was closed.".into(), false, true),
-                Ok(Err(error)) => (format!("Query canceled locally. Connection closed: {error}"), true, true),
-                Err(_) => ("Query canceled locally. The server did not confirm cancellation, so the connection was closed.".into(), true, true),
+            },
+            _ = &mut canceled => ("Query canceled while selecting the schema. The connection was closed.".into(), false, true),
+        };
+    }
+
+    if !status.1 && !status.2 {
+        for sql in &script.statements {
+            if !matches!(
+                canceled.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ) {
+                status.0 = "Query canceled".into();
+                break;
             }
+            let kill = connection.cancel(sql);
+            let mut query = pin!(async {
+                let mut result = pin!(connection.execute(sql, remaining));
+                while let Some(event) = result.try_next().await? {
+                    match event {
+                        QueryEvent::Rows(ref rows) => remaining -= rows.len(),
+                        QueryEvent::Elapsed(_) => continue,
+                        QueryEvent::Limited(_) => {
+                            if !limited {
+                                limited = true;
+                                events
+                                    .session(
+                                        id,
+                                        SessionEvent::Query(QueryEvent::Limited(script.row_limit)),
+                                    )
+                                    .await;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    events.session(id, SessionEvent::Query(event)).await;
+                }
+                Ok::<_, crate::db::ConnectError>(())
+            });
+            status = tokio::select! {
+                biased;
+                result = &mut query => match result {
+                    Ok(()) => continue,
+                    Err(error) => (error.to_string(), true, error.connection_lost()),
+                },
+                _ = &mut canceled => {
+                    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+                        let outcome = kill.await?;
+                        if outcome == CancelOutcome::Disconnected {
+                            return Ok(outcome);
+                        }
+                        match query.await {
+                            Err(error) if error.connection_lost() => Err(error),
+                            _ => Ok(outcome),
+                        }
+                    }).await;
+                    match stopped {
+                        Ok(Ok(CancelOutcome::Interrupted)) => ("Query canceled".into(), false, false),
+                        Ok(Ok(CancelOutcome::Disconnected)) => ("Query canceled. The connection was closed.".into(), false, true),
+                        Ok(Err(error)) => (format!("Query canceled locally. Connection closed: {error}"), true, true),
+                        Err(_) => ("Query canceled locally. The server did not confirm cancellation, so the connection was closed.".into(), true, true),
+                    }
+                }
+            };
+            break;
         }
-    };
+    }
+
+    let (text, error, lost) = status;
     let lost = lost.then(|| text.clone());
     events
         .session(

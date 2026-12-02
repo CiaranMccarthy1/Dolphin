@@ -92,6 +92,15 @@ impl DbBackend for MySql {
         with_timeout(self.timeout_seconds, self.conn.ping()).await
     }
 
+    async fn use_schema(&mut self, schema: &str) -> Result<(), ConnectError> {
+        let quoted = schema.replace('`', "``");
+        with_timeout(
+            self.timeout_seconds,
+            self.conn.query_drop(format!("USE `{quoted}`")),
+        )
+        .await
+    }
+
     async fn catalog(&mut self) -> Result<Catalog, ConnectError> {
         self.load_catalog().await
     }
