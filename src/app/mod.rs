@@ -2,6 +2,7 @@
 
 pub(crate) mod browser;
 pub(crate) mod editor;
+pub(crate) mod edits;
 pub(crate) mod export;
 pub(crate) mod inspector;
 pub(crate) mod library;

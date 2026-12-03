@@ -33,3 +33,27 @@ CREATE TABLE inspector_partitions (id INT NOT NULL PRIMARY KEY)
 INSERT INTO inspector_partitions VALUES (10), (100);
 
 CREATE VIEW inspector_view AS SELECT id FROM inspector_partitions;
+
+CREATE TABLE edit_items (
+    tenant_id INT NOT NULL,
+    item_id INT NOT NULL,
+    `display``name` VARCHAR(40) DEFAULT 'new',
+    quantity INT UNSIGNED NOT NULL DEFAULT 0,
+    amount DECIMAL(8,2) DEFAULT 0,
+    payload VARBINARY(16),
+    document JSON,
+    stamp TIMESTAMP(6) NULL,
+    calculated BIGINT GENERATED ALWAYS AS (quantity * 2) STORED,
+    PRIMARY KEY (tenant_id, item_id)
+) ENGINE=InnoDB;
+
+INSERT INTO edit_items (tenant_id, item_id, `display``name`, quantity, amount, payload, document, stamp) VALUES
+    (1, 1, 'One', 2, 1.25, X'00FF', '{"x":1}', '2024-01-02 03:04:05.123456'),
+    (1, 2, 'Two', 3, 2.50, NULL, NULL, NULL),
+    (2, 1, 'Other tenant', 4, 3.75, NULL, NULL, NULL);
+
+CREATE TABLE edit_unique (code VARCHAR(20) UNIQUE, note VARCHAR(40)) ENGINE=InnoDB;
+INSERT INTO edit_unique VALUES ('one', 'Unique row'), (NULL, 'No identity'), (NULL, 'No identity');
+
+CREATE TABLE edit_keyless (note VARCHAR(40)) ENGINE=InnoDB;
+CREATE TABLE edit_nontransactional (id INT PRIMARY KEY) ENGINE=MyISAM;

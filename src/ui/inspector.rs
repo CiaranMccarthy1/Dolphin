@@ -7,7 +7,7 @@ use crate::app::browser::Table;
 use crate::app::inspector::{Inspector, PageRequest, Pane, Request};
 use crate::app::{Command, Session, SessionStatus};
 
-use super::{Dolphin, editor::layout::Layout, results, session};
+use super::{Dolphin, editor::layout::Layout, edits, results, session};
 
 const PANES: [(Pane, &str); 6] = [
     (Pane::Columns, "Columns"),
@@ -59,8 +59,9 @@ impl Dolphin {
                             self.app.selected = Some(tab.profile);
                         }
                         if ui
-                            .small_button("×")
+                            .add_enabled(!tab.edits.pending(), egui::Button::new("×").small())
                             .on_hover_text(format!("Close {name}"))
+                            .on_disabled_hover_text("Apply or discard staged changes first.")
                             .clicked()
                         {
                             close = Some(tab.id);
@@ -123,7 +124,10 @@ impl Dolphin {
             }
             ui.separator();
             if ui
-                .add_enabled(idle, egui::Button::new("Refresh structure"))
+                .add_enabled(
+                    idle && !tab.edits.pending(),
+                    egui::Button::new("Refresh structure"),
+                )
                 .clicked()
             {
                 request = Some(Request::Info);
@@ -133,8 +137,14 @@ impl Dolphin {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(format!(
-                    "Loading {} ({:.1} s)",
-                    if loading.data { "rows" } else { "structure" },
+                    "{} ({:.1} s)",
+                    if loading.applying {
+                        "Applying changes"
+                    } else if loading.data {
+                        "Loading rows"
+                    } else {
+                        "Loading structure"
+                    },
                     loading.started.elapsed().as_secs_f32()
                 ));
                 cancel = ui
@@ -161,9 +171,10 @@ impl Dolphin {
                 if let Some(error) = self.app.clipboard_notice {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
-                let (data, selection, frame) = data_panel(ui, tab, idle && request.is_none());
+                let (data, selection, frame) =
+                    data_panel(ui, tab, idle && request.is_none(), &mut self.edit_dialog);
                 if let Some(data) = data {
-                    request = Some(Request::Page(data));
+                    request = Some(data);
                 }
                 copy = selection;
                 self.grid_frame = frame;
@@ -194,13 +205,15 @@ fn data_panel(
     ui: &mut Ui,
     tab: &mut Inspector,
     idle: bool,
+    dialog: &mut Option<edits::Dialog>,
 ) -> (
-    Option<PageRequest>,
+    Option<Request>,
     Option<crate::app::results::CopyRows>,
     results::GridFrame,
 ) {
     let mut request = None;
     let mut copy = None;
+    let browsing = idle && !tab.edits.pending();
     ui.horizontal_wrapped(|ui| {
         ui.label("Page size");
         ui.add(egui::DragValue::new(&mut tab.size).range(1..=1000));
@@ -209,10 +222,12 @@ fn data_panel(
             egui::TextEdit::singleline(&mut tab.filter)
                 .desired_width(270.0)
                 .hint_text("e.g. id > 10")
-                .interactive(idle),
+                .interactive(browsing),
         );
-        if ui.add_enabled(idle, egui::Button::new("Apply")).clicked()
-            || (idle
+        if ui
+            .add_enabled(browsing, egui::Button::new("Apply filter"))
+            .clicked()
+            || (browsing
                 && filter.lost_focus()
                 && ui.input(|input| input.key_pressed(egui::Key::Enter)))
         {
@@ -222,18 +237,25 @@ fn data_panel(
     if let Some(error) = &tab.data_error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
+    if let Some(apply) = edits::toolbar(ui, tab, idle, dialog) {
+        return (Some(apply), copy, results::GridFrame::default());
+    }
     let Some(page) = &tab.page else {
-        if idle && tab.data_error.is_none() {
-            request.get_or_insert_with(|| tab.page_request());
+        if browsing && tab.data_error.is_none() {
+            request.get_or_insert_with(|| tab.reload.clone().unwrap_or_else(|| tab.page_request()));
         }
-        return (request, copy, results::GridFrame::default());
+        return (
+            request.map(Request::Page),
+            copy,
+            results::GridFrame::default(),
+        );
     };
 
     let size = page.request.limit;
     let offset = page.request.offset;
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(idle && offset > 0, egui::Button::new("Previous"))
+            .add_enabled(browsing && offset > 0, egui::Button::new("Previous"))
             .clicked()
         {
             request = Some(PageRequest {
@@ -243,7 +265,7 @@ fn data_panel(
         }
         ui.label(format!("Page {}", offset / size + 1));
         if ui
-            .add_enabled(idle && page.more, egui::Button::new("Next"))
+            .add_enabled(browsing && page.more, egui::Button::new("Next"))
             .clicked()
         {
             request = Some(PageRequest {
@@ -264,8 +286,13 @@ fn data_panel(
         ui.make_persistent_id(page.id),
         0,
         &page.result,
-        idle,
+        browsing,
         None,
+        tab.inspection.as_ref().map(|info| results::GridEdits {
+            info,
+            edits: &tab.edits,
+            enabled: idle && tab.edit_blocker().is_none(),
+        }),
     );
     match action {
         Some(session::Action::Sort(_, sort)) => {
@@ -278,9 +305,16 @@ fn data_panel(
             }
         }
         Some(session::Action::Copy(_, selection)) => copy = page.result.copy(selection),
+        Some(session::Action::EditCell(row, column)) => {
+            *dialog = edits::Dialog::edit_cell(tab, row, column)
+        }
+        Some(session::Action::DeleteRow(row)) => edits::stage_delete(tab, row),
+        Some(session::Action::UndoDelete(row)) => {
+            tab.edits.rows.remove(&row);
+        }
         _ => {}
     }
-    (request, copy, frame)
+    (request.map(Request::Page), copy, frame)
 }
 
 fn structure_panel(ui: &mut Ui, tab: &Inspector, layout: &mut Layout) -> Option<Table> {

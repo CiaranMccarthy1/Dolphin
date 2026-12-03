@@ -3,14 +3,15 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::db::{ConnectError, DataPage, DbBackend};
+use crate::db::{ConnectError, DataPage, DbBackend, EditContext, EditPlan};
 
 pub(crate) use crate::db::{Inspection, PageRequest};
 
 use super::browser::Table;
+use super::edits::Edits;
 use super::results::{ResultSet, Sort};
 use super::sessions::SessionCommand;
-use super::{App, Command};
+use super::{App, Command, Notice};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pane {
@@ -33,11 +34,14 @@ pub(crate) struct Inspector {
     pub size: usize,
     pub filter: String,
     pub page: Option<Page>,
+    pub edits: Edits,
+    pub reload: Option<PageRequest>,
 }
 
 pub(crate) struct Page {
     pub id: Uuid,
     pub request: PageRequest,
+    pub context: EditContext,
     pub result: ResultSet,
     pub more: bool,
 }
@@ -45,16 +49,19 @@ pub(crate) struct Page {
 pub(crate) enum Request {
     Info,
     Page(PageRequest),
+    Apply(EditPlan),
 }
 
 pub(crate) enum Response {
     Info(Inspection),
-    Page(Page),
+    Page(Box<Page>),
+    Applied(Result<usize, ConnectError>),
 }
 
 pub(crate) struct Loading {
     pub tab: Uuid,
     pub data: bool,
+    pub applying: bool,
     pub started: Instant,
     pub cancel: Option<oneshot::Sender<()>>,
 }
@@ -79,6 +86,8 @@ impl App {
                 size: 100,
                 filter: String::new(),
                 page: None,
+                edits: Edits::default(),
+                reload: None,
             });
             let index = self.inspectors.len() - 1;
             &mut self.inspectors[index]
@@ -88,6 +97,10 @@ impl App {
         self.selected = Some(profile);
         if select_rows {
             tab.pane = Pane::Data;
+            if tab.edits.pending() {
+                return;
+            }
+            tab.reload = None;
             tab.size = 1000;
             tab.filter.clear();
             tab.page = None;
@@ -115,9 +128,16 @@ impl App {
         else {
             return;
         };
-        let data = matches!(request, Request::Page(_));
-        if data {
+        let applying = matches!(request, Request::Apply(_));
+        let data = !matches!(request, Request::Info);
+        if !applying && tab.edits.pending() {
+            return;
+        }
+        if applying {
+            tab.edits.notice = None;
+        } else if data {
             tab.data_error = None;
+            tab.reload = None;
         } else {
             tab.info_error = None;
         }
@@ -126,6 +146,7 @@ impl App {
             tab: id,
             started: Instant::now(),
             data,
+            applying,
             cancel: Some(send),
         });
         let table = tab.table.clone();
@@ -139,37 +160,13 @@ impl App {
 
 impl Inspector {
     pub fn page_request(&self) -> PageRequest {
-        let key = self.inspection.as_ref().map_or_else(Vec::new, |info| {
-            let primary = info.indexes.iter().any(|part| part.name == "PRIMARY");
-            let name = if primary {
-                Some("PRIMARY")
-            } else {
-                info.indexes
-                    .iter()
-                    .find(|index| {
-                        index.unique
-                            && info
-                                .indexes
-                                .iter()
-                                .filter(|part| part.name == index.name)
-                                .all(|part| {
-                                    part.prefix.is_none()
-                                        && part.column.as_ref().is_some_and(|name| {
-                                            info.columns.iter().any(|column| {
-                                                column.name == *name && !column.nullable
-                                            })
-                                        })
-                                })
-                    })
-                    .map(|index| index.name.as_str())
-            };
-            info.indexes
-                .iter()
-                .filter(|part| Some(part.name.as_str()) == name)
-                .filter_map(|part| part.column.clone())
-                .collect()
-        });
         PageRequest {
+            columns: self.inspection.as_ref().map_or_else(Vec::new, |info| {
+                info.columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect()
+            }),
             limit: self.size,
             offset: 0,
             filter: self.filter.clone(),
@@ -177,14 +174,35 @@ impl Inspector {
                 .page
                 .as_ref()
                 .and_then(|page| page.request.sort.clone()),
-            key,
+            key: self
+                .inspection
+                .as_ref()
+                .map_or_else(Vec::new, Inspection::stable_key),
         }
     }
 
     pub fn finish(&mut self, data: bool, result: Result<Response, String>) {
         match result {
             Ok(Response::Info(inspection)) => self.inspection = Some(inspection),
-            Ok(Response::Page(page)) => self.page = Some(page),
+            Ok(Response::Page(page)) => self.page = Some(*page),
+            Ok(Response::Applied(result)) => {
+                let clear =
+                    result.is_ok() || matches!(result, Err(ConnectError::EditOutcomeUnknown(_)));
+                if clear {
+                    self.edits.discard();
+                    self.reload = self.page.take().map(|page| page.request);
+                }
+                self.edits.notice = Some(match result {
+                    Ok(count) => Notice {
+                        text: format!("Applied {count} staged changes."),
+                        error: false,
+                    },
+                    Err(error) => Notice {
+                        text: error.to_string(),
+                        error: true,
+                    },
+                });
+            }
             Err(error) if data => self.data_error = Some(error),
             Err(error) => self.info_error = Some(error),
         }
@@ -197,9 +215,11 @@ pub(super) async fn load(
     request: Request,
 ) -> Result<Response, ConnectError> {
     match request {
+        Request::Apply(_) => Err(anyhow::anyhow!("Write request reached the read worker.").into()),
         Request::Info => backend.inspect(table).await.map(Response::Info),
         Request::Page(request) => {
             let DataPage {
+                context,
                 columns,
                 rows,
                 more,
@@ -211,12 +231,13 @@ pub(super) async fn load(
                     descending: *descending,
                 })
             });
-            Ok(Response::Page(Page {
+            Ok(Response::Page(Box::new(Page {
                 id: Uuid::new_v4(),
                 result: ResultSet::from_page(columns, rows, sort),
                 request,
+                context,
                 more,
-            }))
+            })))
         }
     }
 }

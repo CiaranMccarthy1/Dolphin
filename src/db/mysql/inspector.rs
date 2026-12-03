@@ -2,14 +2,14 @@ use futures_util::TryStreamExt;
 use mysql_async::{Row, prelude::Queryable};
 
 use crate::db::inspector::{
-    ColumnInfo, DataPage, ForeignKey, IndexPart, Inspection, PageRequest, Trigger,
+    ColumnInfo, DataPage, EditContext, ForeignKey, IndexPart, Inspection, PageRequest, Trigger,
 };
 use crate::db::lex::{Token, token_in_mode};
 use crate::db::{Table, quote_identifier};
 
 use super::{ConnectError, MySql, result_columns, result_row, with_timeout};
 
-const COLUMNS: &str = "
+pub(super) const COLUMNS: &str = "
     SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE = 'YES', COLUMN_DEFAULT,
            COLUMN_KEY, EXTRA, COLUMN_COMMENT, COALESCE(GENERATION_EXPRESSION, '')
     FROM information_schema.COLUMNS
@@ -17,13 +17,17 @@ const COLUMNS: &str = "
       AND BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?
     ORDER BY ORDINAL_POSITION LIMIT 4097";
 
-const INDEXES: &str = "
+pub(super) const INDEXES: &str = "
     SELECT INDEX_NAME, NON_UNIQUE = 0, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART, COLLATION, INDEX_TYPE
     FROM information_schema.STATISTICS
     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
       AND BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?
-    ORDER BY INDEX_NAME, SEQ_IN_INDEX LIMIT 4097";
+    ORDER BY INDEX_NAME <> 'PRIMARY', INDEX_NAME, SEQ_IN_INDEX LIMIT 4097";
 
+pub(super) const ENGINE: &str = "
+    SELECT ENGINE FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+      AND BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?";
 const FOREIGN_KEYS: &str = "
     SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA,
            k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME,
@@ -53,41 +57,7 @@ impl MySql {
         let conn = &mut self.conn;
         let params = (&table.schema, &table.name, &table.schema, &table.name);
         let timeout = self.timeout_seconds;
-        let columns = with_timeout(
-            timeout,
-            conn.exec_map(
-                COLUMNS,
-                params,
-                |(name, sql_type, nullable, default, key, extra, comment, generation)| ColumnInfo {
-                    name,
-                    sql_type,
-                    nullable,
-                    default,
-                    key,
-                    extra,
-                    comment,
-                    generation,
-                },
-            ),
-        )
-        .await?;
-        let indexes = with_timeout(
-            timeout,
-            conn.exec_map(
-                INDEXES,
-                params,
-                |(name, unique, position, column, prefix, direction, kind)| IndexPart {
-                    name,
-                    unique,
-                    position,
-                    column,
-                    prefix,
-                    direction,
-                    kind,
-                },
-            ),
-        )
-        .await?;
+        let (engine, columns, indexes) = with_timeout(timeout, table_layout(conn, table)).await?;
         let foreign_keys = with_timeout(
             timeout,
             conn.exec_map(
@@ -146,6 +116,7 @@ impl MySql {
         }
         Ok(Inspection {
             columns,
+            engine,
             indexes,
             foreign_keys,
             ddl,
@@ -162,11 +133,30 @@ impl MySql {
         let conn = &mut self.conn;
         let timeout = self.timeout_seconds;
         tokio::time::timeout(std::time::Duration::from_secs(u64::from(timeout)), async {
+            let (time_zone, sql_mode): (String, String) = conn
+                .query_first("SELECT @@SESSION.time_zone, @@SESSION.sql_mode")
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("The server did not report its session settings.")
+                })?;
+            let context = EditContext {
+                time_zone,
+                sql_mode,
+            };
+            let projected = if request.columns.is_empty() {
+                "*".into()
+            } else {
+                request
+                    .columns
+                    .iter()
+                    .map(|name| quote_identifier(name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             let filter = request.filter.trim();
-            let mut sql = format!("SELECT * FROM {}", qualified(table));
+            let mut sql = format!("SELECT {projected} FROM {}", qualified(table));
             if !filter.is_empty() {
-                let mode: Option<String> = conn.query_first("SELECT @@SESSION.sql_mode").await?;
-                validate_filter(filter, mode.as_deref().unwrap_or_default())?;
+                validate_filter(filter, &context.sql_mode)?;
                 sql.push_str(&format!(" WHERE (\n{filter}\n)"));
             }
             let mut order = Vec::new();
@@ -193,6 +183,7 @@ impl MySql {
                 .exec_iter(sql, (limit as u64 + 1, request.offset as u64))
                 .await?;
             let mut page = DataPage {
+                context,
                 columns: Vec::new(),
                 rows: Vec::new(),
                 more: false,
@@ -216,7 +207,50 @@ impl MySql {
     }
 }
 
-fn qualified(table: &Table) -> String {
+pub(super) async fn table_layout(
+    conn: &mut mysql_async::Conn,
+    table: &Table,
+) -> mysql_async::Result<(Option<String>, Vec<ColumnInfo>, Vec<IndexPart>)> {
+    let params = (&table.schema, &table.name, &table.schema, &table.name);
+    let engine = conn
+        .exec_first::<Option<String>, _, _>(ENGINE, params)
+        .await?
+        .flatten();
+    let columns = conn
+        .exec_map(
+            COLUMNS,
+            params,
+            |(name, sql_type, nullable, default, key, extra, comment, generation)| ColumnInfo {
+                name,
+                sql_type,
+                nullable,
+                default,
+                key,
+                extra,
+                comment,
+                generation,
+            },
+        )
+        .await?;
+    let indexes = conn
+        .exec_map(
+            INDEXES,
+            params,
+            |(name, unique, position, column, prefix, direction, kind)| IndexPart {
+                name,
+                unique,
+                position,
+                column,
+                prefix,
+                direction,
+                kind,
+            },
+        )
+        .await?;
+    Ok((engine, columns, indexes))
+}
+
+pub(super) fn qualified(table: &Table) -> String {
     format!(
         "{}.{}",
         quote_identifier(&table.schema),

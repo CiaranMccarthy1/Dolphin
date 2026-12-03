@@ -1,6 +1,7 @@
 //! Database backend interface and implementations.
 
 mod catalog;
+mod edits;
 pub(crate) mod inspector;
 pub(crate) mod lex;
 mod mysql;
@@ -13,7 +14,10 @@ use futures_util::Stream;
 use crate::storage::Profile;
 
 pub use catalog::{Catalog, Object, ObjectKind, Table, TableColumn};
-pub use inspector::{DataPage, ForeignKey, Inspection, PageRequest, quote_identifier};
+pub use edits::{EditPlan, Mutation, RowChanges};
+pub use inspector::{
+    ColumnInfo, DataPage, EditContext, ForeignKey, Inspection, PageRequest, quote_identifier,
+};
 pub use mysql::{ConnectError, MySql};
 
 pub trait DbBackend: Sized + Send {
@@ -62,6 +66,12 @@ pub trait DbBackend: Sized + Send {
         request: &PageRequest,
     ) -> impl Future<Output = Result<DataPage, Self::ConnectionError>> + Send;
 
+    fn apply_edits(
+        &mut self,
+        plan: EditPlan,
+        cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> impl Future<Output = Result<usize, Self::ConnectionError>> + Send;
+
     fn execute<'a>(
         &'a mut self,
         sql: &'a str,
@@ -94,7 +104,7 @@ pub enum CancelOutcome {
     Disconnected,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Cell {
     Null,
     Int(i64),

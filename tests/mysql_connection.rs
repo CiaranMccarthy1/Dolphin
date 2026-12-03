@@ -374,6 +374,7 @@ async fn inspects_and_pages_tables_on_both_engines() {
         assert!(info.triggers[0].body.contains("TRIM("));
 
         let mut request = PageRequest {
+            columns: Vec::new(),
             limit: 1,
             offset: 0,
             filter: "tenant_id IN (SELECT tenant_id FROM dolphin.inspector_parent)".into(),

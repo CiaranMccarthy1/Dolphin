@@ -13,6 +13,9 @@ pub(super) enum Action {
     Advance(bool),
     Sort(usize, Sort),
     Copy(usize, CopySelection),
+    EditCell(usize, usize),
+    DeleteRow(usize),
+    UndoDelete(usize),
     Export(usize, Vec<usize>, ExportFormat),
 }
 
@@ -102,7 +105,12 @@ pub(super) fn panel(
         } else if let Some(loading) = &session.inspector {
             ui.spinner();
             ui.label(format!(
-                "Inspecting table ({:.1} s)",
+                "{} ({:.1} s)",
+                if loading.applying {
+                    "Applying changes"
+                } else {
+                    "Inspecting table"
+                },
                 loading.started.elapsed().as_secs_f32()
             ));
             if ui

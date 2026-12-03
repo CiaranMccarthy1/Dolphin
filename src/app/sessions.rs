@@ -355,6 +355,12 @@ pub(super) async fn run(
                     keepalive.reset();
                 }
                 Some(SessionCommand::Inspect(table, request, cancel)) => {
+                    if let inspector::Request::Apply(plan) = request {
+                        let outcome = connection.apply_edits(plan, cancel).await;
+                        events.session(id, SessionEvent::Inspected(Ok(inspector::Response::Applied(outcome)))).await;
+                        keepalive.reset();
+                        continue;
+                    }
                     let result = tokio::select! {
                         biased;
                         result = inspector::load(&mut connection, &table, request) => Some(result),

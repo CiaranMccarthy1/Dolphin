@@ -3,6 +3,7 @@
 mod browser;
 mod connections;
 mod editor;
+mod edits;
 mod inspector;
 mod library;
 mod results;
@@ -27,6 +28,7 @@ pub struct Dolphin {
     browser: browser::BrowserView,
     editor_view: editor::EditorView,
     ddl_layout: editor::layout::Layout,
+    edit_dialog: Option<edits::Dialog>,
     library_view: library::LibraryView,
     welcome: bool,
 }
@@ -47,6 +49,7 @@ impl Dolphin {
             browser: browser::BrowserView::default(),
             editor_view: editor::EditorView::default(),
             ddl_layout: editor::layout::Layout::default(),
+            edit_dialog: None,
             library_view: library::LibraryView::default(),
             welcome: false,
         }

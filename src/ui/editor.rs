@@ -184,6 +184,9 @@ impl Dolphin {
                 session::Action::Disconnect => self.app.disconnect(profile),
                 session::Action::Advance(drain) => self.app.advance_result(profile, drain),
                 session::Action::Sort(set, sort) => self.app.sort_result(profile, set, sort),
+                session::Action::EditCell(..)
+                | session::Action::DeleteRow(_)
+                | session::Action::UndoDelete(_) => {}
                 session::Action::Copy(set, selection) => {
                     self.app.copy_rows(profile, set, selection)
                 }

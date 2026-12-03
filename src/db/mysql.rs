@@ -1,4 +1,5 @@
 mod catalog;
+mod edits;
 mod inspector;
 
 use std::net::Ipv6Addr;
@@ -15,8 +16,8 @@ use url::{Host, Url};
 use crate::storage::{Profile, SslMode};
 
 use super::{
-    CancelOutcome, Catalog, Cell, Column, DataPage, DbBackend, Inspection, PageLimit, PageRequest,
-    QueryEvent, Table, TableColumn, quote_identifier,
+    CancelOutcome, Catalog, Cell, Column, DataPage, DbBackend, EditPlan, Inspection, PageLimit,
+    PageRequest, QueryEvent, Table, TableColumn, quote_identifier,
 };
 
 pub struct MySql {
@@ -35,6 +36,12 @@ pub enum ConnectError {
     Server { code: u16, message: String },
     #[error("MySQL connection error: {0}")]
     Driver(mysql_async::Error),
+    #[error(
+        "The commit outcome is unknown. Reload the table and verify its rows before making further changes. {0}"
+    )]
+    EditOutcomeUnknown(String),
+    #[error("The edit was canceled before commit.")]
+    EditCanceled,
     #[error("The server could not verify the running query")]
     CancelTarget,
 }
@@ -123,6 +130,14 @@ impl DbBackend for MySql {
         request: &PageRequest,
     ) -> Result<DataPage, ConnectError> {
         self.load_page(table, request).await
+    }
+
+    async fn apply_edits(
+        &mut self,
+        plan: EditPlan,
+        cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<usize, ConnectError> {
+        self.apply_table_edits(plan, cancel).await
     }
 
     fn cancel(
@@ -343,6 +358,9 @@ fn decode(value: Value, ty: ColumnType, flags: ColumnFlags, binary_collation: bo
 
     match value {
         Value::NULL => Cell::Null,
+        Value::Int(value) if flags.contains(ColumnFlags::UNSIGNED_FLAG) && value >= 0 => {
+            Cell::UInt(value as u64)
+        }
         Value::Int(value) => Cell::Int(value),
         Value::UInt(value) => Cell::UInt(value),
         Value::Float(value) => Cell::Float(value.into()),

@@ -174,7 +174,7 @@ and **Refresh structure** reloads the metadata.
 Open **Data** to browse the first 100 rows, or choose **Select Rows – Limit
 1000** from the sidebar context menu to open a 1,000-row page. Change **Page
 size** or enter a SQL predicate without the WHERE keyword (for example
-`id > 10`), then choose **Apply**. The field accepts one expression and
+`id > 10`), then choose **Apply filter**. The field accepts one expression and
 excludes SQL comments, statement separators, and parameter placeholders.
 Click a column header to sort across all matching rows on the server. Use
 **Previous** and **Next** to page through that order. Dolphin uses a primary
@@ -186,3 +186,25 @@ Fresh MySQL and MariaDB fixtures include composite keys, a generated column,
 a partitioned table, and identifiers with embedded backticks. To add them to
 an existing development fixture, import [docker/inspector.sql](docker/inspector.sql)
 into its `dolphin` schema.
+
+### Editing data
+
+Double-click a cell or choose **Edit cell** from its context menu. Choose
+**Value** or **NULL**, then **Stage change**. Use **Insert row** to stage a new
+row and leave fields at **Default** to use server defaults. Right-click a row
+number and choose **Stage delete** to mark it for removal. Dolphin highlights
+staged changes and keeps them on the current page. Use **Discard all** to clear
+them.
+
+Choose **Review & apply** to see prepared SQL and its parameters, then
+**Confirm apply** to commit the batch. One server error or a change to an
+original row rolls back the batch. Reload after a conflict before restaging.
+Apply uses its own transaction so an open transaction in the SQL editor stays
+under your control. Cancel is available until the commit begins.
+
+Editing requires an InnoDB table and a primary key or unique index on columns.
+Updating or deleting a row requires a unique key with non-NULL values on that
+row. Generated columns and fields requiring spatial or vector expressions
+remain read-only. Server triggers and cascading foreign keys run normally.
+Trigger writes to nontransactional tables can survive a rollback. Dolphin
+accepts up to 100 staged rows per batch.

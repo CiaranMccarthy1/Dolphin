@@ -7,7 +7,9 @@ use egui::{Align, Button, Id, Label, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::Session;
+use crate::app::edits::{Edits, MAX_STAGED, RowEdit};
 use crate::app::export::ExportFormat;
+use crate::app::inspector::Inspection;
 use crate::app::results::{Cell, CopySelection, MAX_ROWS, ResultSet, Sort};
 
 use super::connections::show_notice;
@@ -105,6 +107,7 @@ pub(super) fn panel(
             set,
             session.paused || session.started.is_none(),
             Some(export_pending),
+            None,
         );
         (action.or(grid_action), frame)
     } else {
@@ -120,6 +123,12 @@ pub(super) fn panel(
     }
 }
 
+pub(super) struct GridEdits<'a> {
+    pub info: &'a Inspection,
+    pub edits: &'a Edits,
+    pub enabled: bool,
+}
+
 pub(super) fn grid(
     ui: &mut Ui,
     id: Id,
@@ -127,6 +136,7 @@ pub(super) fn grid(
     set: &ResultSet,
     can_sort: bool,
     export_pending: Option<bool>,
+    editing: Option<GridEdits<'_>>,
 ) -> (Option<Action>, GridFrame) {
     let mut state = ui
         .data(|data| data.get_temp::<GridState>(id))
@@ -277,15 +287,34 @@ pub(super) fn grid(
                         let index = row.index();
                         let source = set.source_row(index);
                         let cells = set.rows.get(source);
+                        let deleted = editing.as_ref().is_some_and(|edit| {
+                            matches!(edit.edits.rows.get(&source), Some(RowEdit::Delete))
+                        });
+                        let eligible = editing
+                            .as_ref()
+                            .is_some_and(|edit| edit.enabled && edit.info.row_key(cells).is_some());
+                        let room = editing.as_ref().is_some_and(|edit| {
+                            edit.edits.len() < MAX_STAGED || edit.edits.rows.contains_key(&source)
+                        });
                         row.set_selected(
                             state
                                 .selected
                                 .is_some_and(|span| selection(span).contains(&index)),
                         );
                         row.col(|ui| {
-                            let response = ui
-                                .add(Button::new((index + 1).to_string()).frame(false))
-                                .on_hover_text("Click to select. Shift-click to extend.");
+                            let mut label = RichText::new((index + 1).to_string());
+                            if deleted {
+                                label = label.strikethrough().color(ui.visuals().warn_fg_color);
+                            }
+                            let response =
+                                ui.add(Button::new(label).frame(false))
+                                    .on_hover_text(if deleted {
+                                        "Staged for deletion"
+                                    } else if eligible {
+                                        "Right-click for row actions"
+                                    } else {
+                                        "Click to select. Shift-click to extend."
+                                    });
                             if response.clicked() {
                                 let shift = ui.input(|input| input.modifiers.shift);
                                 let anchor = state
@@ -295,6 +324,25 @@ pub(super) fn grid(
                                 state.selected = Some((anchor, index));
                             }
                             response.context_menu(|ui| {
+                                if eligible && room {
+                                    let label = if deleted {
+                                        "Undo staged delete"
+                                    } else {
+                                        "Stage delete"
+                                    };
+                                    if ui.button(label).clicked() {
+                                        action = Some(if deleted {
+                                            Action::UndoDelete(source)
+                                        } else {
+                                            Action::DeleteRow(source)
+                                        });
+                                        ui.close();
+                                    }
+                                } else if editing.as_ref().is_some_and(|edit| edit.enabled)
+                                    && !eligible
+                                {
+                                    ui.weak("This row has no non-NULL unique key.");
+                                }
                                 if ui.button("Copy row").clicked() {
                                     action = Some(copy(
                                         set_index,
@@ -318,9 +366,20 @@ pub(super) fn grid(
                             });
                         });
                         for &column in &state.columns {
-                            let cell = &cells[column];
+                            let staged = (!deleted)
+                                .then(|| editing.as_ref()?.edits.cell(source, column))
+                                .flatten();
+                            let cell = staged.unwrap_or(&cells[column]);
+                            let can_edit = eligible
+                                && room
+                                && !deleted
+                                && editing
+                                    .as_ref()
+                                    .and_then(|edit| edit.info.columns.get(column))
+                                    .is_some_and(|meta| meta.writable());
                             row.col(|ui| {
                                 let (value, expandable) = format::preview(cell);
+                                let expandable = expandable && staged.is_none();
                                 let numeric = matches!(
                                     cell,
                                     Cell::Int(_)
@@ -340,13 +399,32 @@ pub(super) fn grid(
                                     } else {
                                         text
                                     };
+                                    let text = if deleted {
+                                        text.strikethrough().color(ui.visuals().warn_fg_color)
+                                    } else if staged.is_some() {
+                                        text.color(ui.visuals().warn_fg_color).strong()
+                                    } else {
+                                        text
+                                    };
                                     let response =
                                         ui.add(Label::new(text).truncate().sense(Sense::click()));
-                                    if expandable && response.clicked() {
+                                    if can_edit && response.double_clicked() {
+                                        state.detail = None;
+                                        action = Some(Action::EditCell(source, column));
+                                    } else if expandable && response.clicked() && !can_edit {
                                         state.detail = Some((source, column));
                                     }
                                     response.context_menu(|ui| {
-                                        if ui.button("Copy cell").clicked() {
+                                        if can_edit && ui.button("Edit cell").clicked() {
+                                            action = Some(Action::EditCell(source, column));
+                                            ui.close();
+                                        }
+                                        let label = if staged.is_some() {
+                                            "Copy saved cell"
+                                        } else {
+                                            "Copy cell"
+                                        };
+                                        if ui.button(label).clicked() {
                                             copied_cell = Some((index, column));
                                             ui.close();
                                         }
