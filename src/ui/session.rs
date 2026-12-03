@@ -89,7 +89,9 @@ pub(super) fn panel(
             egui::DragValue::new(&mut session.row_limit).range(1..=MAX_ROWS),
         );
         if let Some(started) = session.started {
-            let status = if session.paused {
+            let status = if session.review.is_some() {
+                "Awaiting confirmation"
+            } else if session.paused {
                 "Paused"
             } else {
                 ui.spinner();
@@ -115,6 +117,15 @@ pub(super) fn panel(
             ));
             if ui
                 .add_enabled(loading.cancel.is_some(), egui::Button::new("Cancel"))
+                .clicked()
+            {
+                action = Some(Action::Cancel);
+            }
+        } else if session.browser.loading() {
+            ui.spinner();
+            ui.label("Loading schema metadata");
+            if ui
+                .add_enabled(!session.browser.canceling, egui::Button::new("Cancel"))
                 .clicked()
             {
                 action = Some(Action::Cancel);

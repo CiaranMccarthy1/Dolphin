@@ -1,4 +1,6 @@
+pub(crate) mod completion;
 pub(crate) mod edit;
+pub(super) mod intelligence;
 pub(crate) mod sql;
 
 pub(crate) use crate::storage::Draft;
@@ -8,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use super::{App, Command};
+use super::{App, Command, Notice};
 
 pub(crate) enum Run {
     Statement(usize),
@@ -39,6 +41,43 @@ impl Run {
 }
 
 impl App {
+    pub fn format_sql(&mut self, id: Uuid) {
+        if self.format_pending.is_none()
+            && let Some(tab) = self.editor.tabs.iter().find(|tab| tab.id == id)
+        {
+            let source = tab.text.clone();
+            self.format_pending = Some(id);
+            self.format_notice = None;
+            self.dispatch(Command::FormatSql(id, source));
+        }
+    }
+
+    pub(super) fn apply_format(&mut self, id: Uuid, result: anyhow::Result<(String, String)>) {
+        self.format_pending = None;
+        match result {
+            Ok((source, formatted)) => {
+                if let Some(tab) = self.editor.tabs.iter_mut().find(|tab| tab.id == id) {
+                    if tab.text != source {
+                        self.format_notice = Some(Notice {
+                            text: "The draft changed while formatting. Your edits were kept."
+                                .into(),
+                            error: false,
+                        });
+                    } else if source != formatted {
+                        tab.text = formatted;
+                        self.draft_changed(id);
+                    }
+                }
+            }
+            Err(error) => {
+                self.format_notice = Some(Notice {
+                    text: error.to_string(),
+                    error: true,
+                })
+            }
+        }
+    }
+
     pub fn new_tab(&mut self, profile: Option<Uuid>) {
         let schema = profile
             .and_then(|id| self.profiles.iter().find(|p| p.id == id))

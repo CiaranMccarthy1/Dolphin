@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::db::{CancelOutcome, DbBackend, MySql, PageLimit, QueryEvent};
 
 use super::browser::{self, Browser, Load, Metadata};
-use super::editor::Run;
+use super::editor::{Run, intelligence};
 use super::inspector::{self, Loading};
 use super::library::{HistoryEntry, Outcome};
 use super::results::{MAX_ROWS, QueryOutput};
@@ -23,6 +23,7 @@ pub(crate) enum SessionCommand {
         text: String,
         run: Run,
         schema: String,
+        safe_updates: bool,
         pages: watch::Sender<PageLimit>,
         cancel: oneshot::Receiver<()>,
     },
@@ -36,9 +37,18 @@ pub(super) enum SessionEvent {
     Lost(String),
     Closed,
     Query(QueryEvent),
+    Review(Review),
+    Schema(String),
+    CatalogChanged,
     Metadata(Result<Metadata, String>),
     Inspected(Result<inspector::Response, String>),
     QueryEnded { elapsed: Duration, notice: Notice },
+}
+
+pub(crate) struct Review {
+    pub count: usize,
+    pub statements: Vec<String>,
+    pub decision: oneshot::Sender<bool>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -52,6 +62,8 @@ pub(crate) enum SessionStatus {
 pub(crate) struct Session {
     pub profile: Profile,
     pub browser: Browser,
+    pub schema: String,
+    pub review: Option<Review>,
     pub inspector: Option<Loading>,
     pub status: SessionStatus,
     pub output_tab: Option<Uuid>,
@@ -84,6 +96,7 @@ impl App {
             if !matches!(session.status, SessionStatus::Lost(_)) {
                 return;
             }
+            session.schema.clone_from(&profile.schema);
             session.profile = profile.clone();
             session.status = SessionStatus::Connecting;
             session.browser.reset();
@@ -91,6 +104,8 @@ impl App {
             self.sessions.push(Session {
                 profile: profile.clone(),
                 browser: Browser::default(),
+                schema: profile.schema.clone(),
+                review: None,
                 inspector: None,
                 status: SessionStatus::Connecting,
                 output_tab: None,
@@ -138,6 +153,7 @@ impl App {
             let request = SessionCommand::Execute {
                 text: tab.text.clone(),
                 schema: tab.schema.clone(),
+                safe_updates: !self.editor.skip_safe_updates,
                 run,
                 pages,
                 cancel,
@@ -171,12 +187,27 @@ impl App {
             .sessions
             .iter_mut()
             .find(|session| session.profile.id == id)
-            && let Some(cancel) = session
+        {
+            if let Some(cancel) = session
                 .cancel
                 .take()
                 .or_else(|| session.inspector.as_mut()?.cancel.take())
+            {
+                let _ = cancel.send(());
+            } else {
+                session.browser.cancel();
+            }
+        }
+    }
+
+    pub fn answer_review(&mut self, id: Uuid, approved: bool) {
+        if let Some(review) = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.profile.id == id)
+            .and_then(|session| session.review.take())
         {
-            let _ = cancel.send(());
+            let _ = review.decision.send(approved);
         }
     }
 
@@ -225,6 +256,7 @@ impl App {
                 }
                 session.status = SessionStatus::Lost(error);
                 session.cancel = None;
+                session.review = None;
                 session.started = None;
                 session.paused = false;
                 session.pages = None;
@@ -235,6 +267,11 @@ impl App {
                 }
             }
             SessionEvent::Metadata(result) => session.browser.finish(result),
+            SessionEvent::Review(review) if session.status == SessionStatus::Connected => {
+                session.review = Some(review)
+            }
+            SessionEvent::Schema(schema) => session.schema = schema,
+            SessionEvent::CatalogChanged => session.browser.reset(),
             SessionEvent::Inspected(result) => {
                 if let Some(loading) = session.inspector.take()
                     && let Some(tab) = self.inspectors.iter_mut().find(|tab| tab.id == loading.tab)
@@ -255,6 +292,7 @@ impl App {
                 session.output.elapsed.get_or_insert(elapsed);
                 session.output.notice = Some(notice);
                 session.cancel = None;
+                session.review = None;
                 session.started = None;
                 session.paused = false;
                 session.pages = None;
@@ -296,11 +334,40 @@ pub(super) async fn run(
     loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(SessionCommand::Execute { text, run, schema, pages, cancel }) => {
+                Some(SessionCommand::Execute { text, run, schema, safe_updates, pages, mut cancel }) => {
                     let (statements, source) = run.prepare(&text);
+                    let effects: Vec<_> = statements.iter().map(|sql| intelligence::effects(sql)).collect();
+                    if safe_updates && effects.iter().any(|effect| effect.unfiltered_write) {
+                        let (decision, reply) = oneshot::channel();
+                        let count = effects.iter().filter(|effect| effect.unfiltered_write).count();
+                        let samples = effects.iter().zip(&statements).filter(|(effect, _)| effect.unfiltered_write)
+                            .take(20).map(|(_, sql)| {
+                                let end = sql.floor_char_boundary(sql.len().min(500));
+                                let mut sample = sql[..end].to_owned();
+                                if end < sql.len() {
+                                    sample.push('…');
+                                }
+                                sample
+                            }).collect();
+                        events.session(id, SessionEvent::Review(Review { count, statements: samples, decision })).await;
+                        let approved = tokio::select! {
+                            biased;
+                            _ = &mut cancel => false,
+                            approved = reply => approved.unwrap_or(false),
+                        };
+                        if !approved {
+                            events.session(id, SessionEvent::QueryEnded {
+                                elapsed: Duration::ZERO,
+                                notice: Notice { text: "Execution canceled before any statement ran.".into(), error: false },
+                            }).await;
+                            keepalive.reset();
+                            continue;
+                        }
+                    }
                     let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                     let summary = execute(id, &mut connection, &events, Script {
                         statements: &statements,
+                        effects: &effects,
                         schema: &schema,
                         pages,
                     }, cancel).await;
@@ -401,6 +468,7 @@ pub(super) async fn run(
 
 struct Script<'a> {
     statements: &'a [String],
+    effects: &'a [intelligence::Effects],
     schema: &'a str,
     pages: watch::Sender<PageLimit>,
 }
@@ -431,7 +499,10 @@ async fn execute(
     } else if !script.schema.is_empty() {
         status = tokio::select! {
             result = connection.use_schema(script.schema) => match result {
-                Ok(()) => status,
+                Ok(()) => {
+                    events.session(id, SessionEvent::Schema(script.schema.to_owned())).await;
+                    status
+                }
                 Err(error) => {
                     let lost = error.connection_lost() || matches!(error, crate::db::ConnectError::Timeout(_));
                     (error.to_string(), true, lost)
@@ -445,7 +516,7 @@ async fn execute(
     }
 
     if !status.1 && !status.2 {
-        for sql in script.statements {
+        for (sql, effects) in script.statements.iter().zip(script.effects) {
             if !matches!(
                 canceled.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
@@ -471,7 +542,15 @@ async fn execute(
             status = tokio::select! {
                 biased;
                 result = &mut query => match result {
-                    Ok(()) => continue,
+                    Ok(()) => {
+                        if effects.ddl {
+                            events.session(id, SessionEvent::CatalogChanged).await;
+                        }
+                        if let Some(schema) = &effects.schema {
+                            events.session(id, SessionEvent::Schema(schema.clone())).await;
+                        }
+                        continue;
+                    }
                     Err(error) => (error.to_string(), true, error.connection_lost()),
                 },
                 _ = &mut canceled => {
@@ -495,6 +574,9 @@ async fn execute(
                     }
                 }
             };
+            if effects.ddl {
+                events.session(id, SessionEvent::CatalogChanged).await;
+            }
             break;
         }
     }

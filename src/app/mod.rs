@@ -28,6 +28,7 @@ use sessions::{SessionCommand, SessionEvent};
 
 pub(crate) enum Command {
     SaveEditor(u64, Workspace),
+    FormatSql(Uuid, String),
     HistoryLimit(usize),
     ChangeSnippet(library::SnippetChange),
     Export(export::Export),
@@ -55,6 +56,7 @@ enum Event {
     Copied(Result<String, &'static str>),
     EditorLoaded(Result<Workspace>),
     EditorSaved(u64, Result<()>),
+    Formatted(Uuid, Result<(String, String)>),
     Loaded(Result<Vec<Profile>>),
     Changed(Result<(Vec<Profile>, Option<String>)>),
     Tested(Result<Duration>),
@@ -97,6 +99,8 @@ pub(crate) struct App {
     pub editor: Workspace,
     pub editor_loaded: bool,
     pub editor_notice: Option<String>,
+    pub format_pending: Option<Uuid>,
+    pub format_notice: Option<Notice>,
     pub editor_revision: u64,
     pub editor_saved: u64,
     pub editor_due: Option<Instant>,
@@ -134,6 +138,8 @@ impl App {
             editor: Workspace::default(),
             editor_loaded: false,
             editor_notice: None,
+            format_pending: None,
+            format_notice: None,
             editor_revision: 0,
             editor_saved: 0,
             editor_due: None,
@@ -162,6 +168,7 @@ impl App {
             | Command::Session(..)
             | Command::FrameTimes { .. }
             | Command::SaveEditor(..)
+            | Command::FormatSql(..)
             | Command::SortResult(..)
             | Command::CopyRows(..)
             | Command::HistoryLimit(..)
@@ -256,6 +263,7 @@ impl App {
                     }
                     Err(error) => self.editor_notice = Some(format!("{error:#}")),
                 },
+                Ok(Event::Formatted(id, result)) => self.apply_format(id, result),
                 Ok(Event::Session(id, event)) => self.update_session(id, event),
                 Ok(event) => close_dialog |= self.update_profiles(event),
                 Err(mpsc::error::TryRecvError::Disconnected) if self.activity.take().is_some() => {
@@ -308,6 +316,7 @@ impl App {
             Event::Session(..)
             | Event::EditorLoaded(..)
             | Event::EditorSaved(..)
+            | Event::Formatted(..)
             | Event::Sorted(..)
             | Event::Copied(..)
             | Event::History(..)
@@ -469,6 +478,20 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
                     {
                         events.send(Event::Copied(copied)).await;
                     }
+                });
+                continue;
+            }
+            Command::FormatSql(id, source) => {
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        let formatted = editor::intelligence::format_sql(&source)?;
+                        Ok((source, formatted))
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result);
+                    events.send(Event::Formatted(id, result)).await;
                 });
                 continue;
             }

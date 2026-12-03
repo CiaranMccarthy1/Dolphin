@@ -81,6 +81,16 @@ fn statements(sql: &str) -> Vec<Statement<'_>> {
     scan(sql, ";").0
 }
 
+pub(super) fn completion_range(text: &str, cursor: usize) -> Range<usize> {
+    let statements = statements(text);
+    let at = statements.partition_point(|statement| statement.sql.end < cursor);
+    if let Some(statement) = statements.get(at) {
+        statement.sql.clone()
+    } else {
+        statements.last().map_or(0, |statement| statement.end)..text.len()
+    }
+}
+
 pub(super) fn at_cursor(sql: &str, cursor: usize) -> Option<(&str, &str)> {
     let statements = statements(sql);
     let at = statements.partition_point(|statement| statement.end <= cursor);

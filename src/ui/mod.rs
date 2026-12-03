@@ -234,6 +234,8 @@ impl eframe::App for Dolphin {
             self.app.active_inspector = None;
         }
 
+        self.query_review(ui.ctx());
+
         let running = self
             .app
             .sessions

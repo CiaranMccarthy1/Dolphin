@@ -21,6 +21,8 @@ pub(crate) struct Workspace {
     pub tabs: Vec<Draft>,
     pub closed: Vec<Draft>,
     pub active: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_safe_updates: bool,
 }
 
 impl Storage {
@@ -52,6 +54,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_workspaces_default_to_safe_updates() {
+        let restored: Workspace =
+            serde_json::from_str(r#"{"tabs":[],"closed":[],"active":null}"#).unwrap();
+        assert!(!restored.skip_safe_updates);
+    }
+
+    #[test]
     fn workspace_restores_active_and_closed_drafts() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open_at(directory.path().to_owned()).unwrap();
@@ -70,12 +79,14 @@ mod tests {
                 ..tab
             }],
             active: Some(id),
+            skip_safe_updates: true,
         };
         storage.save_editor(&workspace).unwrap();
         drop(storage);
         let reopened = Storage::open_at(directory.path().to_owned()).unwrap();
         let restored = reopened.load_editor().unwrap();
         assert_eq!(restored.active, Some(id));
+        assert!(restored.skip_safe_updates);
         assert_eq!(restored.tabs[0].text, workspace.tabs[0].text);
         assert_eq!(restored.closed[0].profile, workspace.closed[0].profile);
         assert_eq!(

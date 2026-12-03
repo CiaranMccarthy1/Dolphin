@@ -1,3 +1,4 @@
+mod completion;
 pub(super) mod layout;
 
 use std::any::TypeId;
@@ -20,9 +21,65 @@ pub(super) struct EditorView {
     replacement: String,
     rename: Option<Uuid>,
     layout: layout::Layout,
+    completion: completion::Popup,
 }
 
 impl Dolphin {
+    pub(super) fn query_review(&mut self, ctx: &egui::Context) {
+        let Some(session) = self
+            .app
+            .sessions
+            .iter()
+            .find(|session| session.review.is_some())
+        else {
+            return;
+        };
+        let Some(review) = &session.review else {
+            return;
+        };
+        let profile = session.profile.id;
+        let modal = egui::Modal::new(egui::Id::unique(("confirm-unfiltered-sql", profile))).show(
+            ctx,
+            |ui| {
+                ui.set_width((ctx.content_rect().width() - 32.0).clamp(170.0, 620.0));
+                ui.heading("Run without a WHERE clause?");
+                ui.label(format!(
+                    "{} unfiltered UPDATE or DELETE statements on {}.",
+                    review.count, session.profile.name
+                ));
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        for statement in &review.statements {
+                            ui.monospace(statement);
+                        }
+                        if review.count > review.statements.len() {
+                            ui.label(format!(
+                                "{} more unfiltered statements",
+                                review.count - review.statements.len()
+                            ));
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        Some(false)
+                    } else if ui.button("Run anyway").clicked() {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                })
+                .inner
+            },
+        );
+        if let Some(approved) = modal
+            .inner
+            .or_else(|| modal.should_close().then_some(false))
+        {
+            self.app.answer_review(profile, approved);
+        }
+    }
+
     pub(super) fn open_workspace(&mut self, profile: Uuid) {
         self.welcome = false;
         self.app.active_inspector = None;
@@ -71,6 +128,7 @@ impl Dolphin {
             }
             return;
         }
+        show_notice(ui, self.app.format_notice.as_ref());
         self.editor_view.tabs(ui, &mut self.app);
         let Some(id) = self.app.editor.active else {
             return;
@@ -78,6 +136,8 @@ impl Dolphin {
         let Some(index) = self.app.editor.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        let safe_updates = self.app.editor.skip_safe_updates;
+        let mut skip_safe_updates = safe_updates;
         let tab = &mut self.app.editor.tabs[index];
         let before = tab.profile;
         let mut changed = false;
@@ -92,6 +152,7 @@ impl Dolphin {
         let mut action = None;
         let mut run_button = false;
         let mut all_button = false;
+        let mut format = false;
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt(("editor-profile", id))
                 .selected_text(name.map_or_else(
@@ -141,6 +202,24 @@ impl Dolphin {
                 .add_enabled(ready, egui::Button::new("Run script"))
                 .on_hover_text("Ctrl+Shift+Enter or F5")
                 .clicked();
+            ui.menu_button("SQL tools", |ui| {
+                format = ui
+                    .add_enabled(
+                        !tab.text.trim().is_empty() && self.app.format_pending.is_none(),
+                        egui::Button::new("Format SQL"),
+                    )
+                    .clicked();
+                if format {
+                    ui.close();
+                }
+                let mut confirm = !skip_safe_updates;
+                if ui
+                    .checkbox(&mut confirm, "Confirm UPDATE/DELETE without WHERE")
+                    .changed()
+                {
+                    skip_safe_updates = !confirm;
+                }
+            });
             if ui.button("Find").on_hover_text("Ctrl+F").clicked() {
                 self.editor_view.search = Some(false);
             }
@@ -152,13 +231,23 @@ impl Dolphin {
         } else {
             ui.available_height()
         };
-        let (edited, run) = self.editor_view.edit(
+        let (edited, run, metadata) = self.editor_view.edit(
             ui,
             tab,
             editor_height,
-            run_button,
-            all_button,
+            (run_button, all_button),
             self.dialog.is_none(),
+            completion::Sources {
+                schema: session.as_deref().map_or_else(
+                    || name.map_or("", |profile| profile.schema.as_str()),
+                    |session| session.schema.as_str(),
+                ),
+                metadata: session
+                    .as_deref()
+                    .filter(|session| session.status == crate::app::SessionStatus::Connected)
+                    .map(|session| &session.browser),
+                snippets: self.app.snippets.as_deref().unwrap_or_default(),
+            },
         );
         changed |= edited;
         if let Some(session) = session {
@@ -175,8 +264,20 @@ impl Dolphin {
         if changed {
             self.app.draft_changed(id);
         }
+        if safe_updates != skip_safe_updates {
+            self.app.editor.skip_safe_updates = skip_safe_updates;
+            self.app.editor_changed();
+        }
+        if format {
+            self.editor_view.completion.close();
+            self.app.format_sql(id);
+        }
         if let Some(run) = run {
             self.app.execute(id, run);
+        } else if let Some(profile) = next_profile
+            && let Some(metadata) = metadata
+        {
+            self.app.load_metadata(profile, metadata);
         }
         if let Some((profile, action)) = action {
             match action {
@@ -308,10 +409,10 @@ impl EditorView {
         ui: &mut Ui,
         draft: &mut Draft,
         height: f32,
-        run_button: bool,
-        all_button: bool,
+        buttons: (bool, bool),
         shortcuts: bool,
-    ) -> (bool, Option<Run>) {
+        sources: completion::Sources<'_>,
+    ) -> (bool, Option<Run>, Option<crate::app::browser::Load>) {
         let id = ui.make_persistent_id(("sql", draft.id));
         let ctx = ui.ctx().clone();
         let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
@@ -321,9 +422,12 @@ impl EditorView {
             ..sql::char_byte(&draft.text, sorted.end.into());
         let cursor = sql::char_byte(&draft.text, previous.primary.index.into());
         let (mut run, mut all, mut search_focus, mut comment) =
-            (run_button, all_button, false, false);
+            (buttons.0, buttons.1, false, false);
+        let focused = shortcuts && ctx.memory(|memory| memory.has_focus(id));
+        let (complete, completed) = self.completion.input(ui, draft, cursor, focused);
+        let mut changed = completed.is_some();
+        let mut goto = completed;
         if shortcuts {
-            let focused = ctx.memory(|memory| memory.has_focus(id));
             ui.input_mut(|input| {
                 all |= input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Enter)
                     || input.consume_key(Modifiers::NONE, Key::F5);
@@ -340,8 +444,6 @@ impl EditorView {
                 }
             });
         }
-        let mut changed = false;
-        let mut goto = None;
         if let Some(replacing) = self.search {
             let mut find = false;
             let mut replace = false;
@@ -404,6 +506,10 @@ impl EditorView {
             ctx.memory_mut(|mem| mem.request_focus(id));
         }
 
+        if !shortcuts || run || all || search_focus || goto.is_some() {
+            self.completion.close();
+        }
+        let mut metadata = None;
         egui::Frame::new()
             .fill(ui.visuals().extreme_bg_color)
             .show(ui, |ui| {
@@ -415,9 +521,15 @@ impl EditorView {
                         let mut layout = |ui: &Ui, buffer: &dyn egui::TextBuffer, _: f32| {
                             self.layout.shape(ui, buffer.as_str())
                         };
-                        let output = TextEdit::multiline(&mut SqlBuffer(&mut draft.text))
+                        let mut output = TextEdit::multiline(&mut SqlBuffer(&mut draft.text))
                             .id(id)
                             .code_editor()
+                            .event_filter(egui::EventFilter {
+                                tab: true,
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                escape: true,
+                            })
                             .frame(egui::Frame::NONE.inner_margin(egui::Margin {
                                 left: 49,
                                 right: 6,
@@ -435,6 +547,20 @@ impl EditorView {
                             .or_else(|| output.state.cursor.char_range())
                             .unwrap_or_default();
                         paint_guides(ui, &output, &draft.text, editor_selection.primary);
+                        if shortcuts && !run && !all && !search_focus && goto.is_none() {
+                            let (completed, load) =
+                                self.completion.show(ui, draft, &output, sources, complete);
+                            metadata = load;
+                            if let Some(range) = completed {
+                                output
+                                    .state
+                                    .cursor
+                                    .set_char_range(Some(cursor_range(&draft.text, range)));
+                                output.state.store(&ctx, id);
+                                ctx.memory_mut(|mem| mem.request_focus(id));
+                                changed = true;
+                            }
+                        }
                         if let Some(range) = &goto {
                             let caret = cursor_range(&draft.text, range.clone()).primary;
                             ui.scroll_to_rect(
@@ -464,7 +590,7 @@ impl EditorView {
         } else {
             None
         };
-        (changed, run)
+        (changed, run, metadata)
     }
 }
 

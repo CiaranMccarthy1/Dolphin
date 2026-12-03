@@ -208,3 +208,26 @@ row. Generated columns and fields requiring spatial or vector expressions
 remain read-only. Server triggers and cascading foreign keys run normally.
 Trigger writes to nontransactional tables can survive a rollback. Dolphin
 accepts up to 100 staged rows per batch.
+
+### SQL completion and safe updates
+
+Suggestions appear as you type. Use **Ctrl+Space** to reopen them, **↑/↓** to
+choose, and **Tab** or **Enter** to insert. **Escape** closes the list. Dolphin
+suggests keywords, functions, schemas, tables, columns from named sources, and
+saved snippets. Type `sel` for `SELECT * FROM`. A qualifier such as `e.` in
+a query with `FROM employees AS e` suggests columns from `employees`.
+Hover a column reference to see its cached SQL type.
+
+Dolphin loads metadata on demand. **Refresh** in the schema browser and DDL
+run in the editor invalidate the connection’s metadata. Completion uses the
+active statement and resolves named tables, views, and aliases. Completion is
+available in drafts up to 128 KiB.
+
+Open **SQL tools** and choose **Format SQL** to format the current draft.
+Dolphin keeps drafts with custom `DELIMITER` directives or changes to
+significant tokens as entered.
+
+**Confirm UPDATE/DELETE without WHERE** is on by default and persists across
+restarts. When a selection or script contains an unfiltered UPDATE or DELETE,
+Dolphin asks before running any statement in that batch. The setting is in
+**SQL tools**.
