@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use crate::db::quote_identifier;
+use crate::storage::Engine;
 use crate::storage::write_atomic;
 
 use super::results::{Cell, Rows, cell_text, hex};
@@ -35,6 +35,7 @@ impl ExportFormat {
 pub(crate) struct Export {
     dialog: rfd::FileDialog,
     format: ExportFormat,
+    engine: Engine,
     columns: Vec<(usize, String)>,
     rows: Rows,
     order: Option<Arc<Vec<usize>>>,
@@ -64,6 +65,7 @@ impl App {
             let job = Export {
                 dialog,
                 format,
+                engine: session.profile.engine,
                 columns: columns
                     .iter()
                     .map(|&index| (index, set.columns[index].name.clone()))
@@ -101,7 +103,7 @@ impl Export {
                 let cells = self.rows.get(source);
                 self.columns.iter().map(move |&(column, _)| &cells[column])
             });
-            write_results(&self.format, &mut out, &names, rows)?;
+            write_results(&self.format, self.engine, &mut out, &names, rows)?;
             out.flush()?;
             Ok(())
         })
@@ -115,6 +117,7 @@ impl Export {
 
 fn write_results<'a>(
     format: &ExportFormat,
+    engine: Engine,
     out: &mut impl Write,
     names: &[&str],
     rows: impl Iterator<Item = impl Iterator<Item = &'a Cell>>,
@@ -169,17 +172,17 @@ fn write_results<'a>(
         ExportFormat::Sql(table) => {
             let names = names
                 .iter()
-                .map(|name| quote_identifier(name))
+                .map(|name| engine.quote(name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let prefix = format!("INSERT INTO {} ({names}) VALUES (", quote_identifier(table));
+            let prefix = format!("INSERT INTO {} ({names}) VALUES (", engine.quote(table));
             for row in rows {
                 out.write_all(prefix.as_bytes())?;
                 for (column, cell) in row.enumerate() {
                     if column > 0 {
                         out.write_all(b", ")?;
                     }
-                    sql_cell(out, cell)?;
+                    sql_cell(out, cell, engine)?;
                 }
                 out.write_all(b");\n")?;
             }
@@ -238,7 +241,7 @@ fn check_sql_names(table: &str, names: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn sql_cell(out: &mut impl Write, cell: &Cell) -> Result<()> {
+fn sql_cell(out: &mut impl Write, cell: &Cell, engine: Engine) -> Result<()> {
     match cell {
         Cell::Null => out.write_all(b"NULL")?,
         Cell::Int(value) => write!(out, "{value}")?,
@@ -246,9 +249,16 @@ fn sql_cell(out: &mut impl Write, cell: &Cell) -> Result<()> {
         Cell::Float(value) => {
             ensure!(
                 value.is_finite(),
-                "MySQL cannot represent non-finite floating point values"
+                "SQL export requires a finite floating point value"
             );
             write!(out, "{value:e}")?;
+        }
+        Cell::Decimal(value) if engine == Engine::PostgreSql => {
+            ensure!(
+                value.parse::<f64>().is_ok(),
+                "Invalid PostgreSQL numeric cell"
+            );
+            write!(out, "'{value}'")?;
         }
         Cell::Decimal(value) => {
             let digits = value.trim_start_matches(['-', '+']);
@@ -264,20 +274,48 @@ fn sql_cell(out: &mut impl Write, cell: &Cell) -> Result<()> {
             );
             out.write_all(value.as_bytes())?;
         }
+        Cell::Bytes(bytes) if engine == Engine::PostgreSql => {
+            out.write_all(b"decode('")?;
+            for byte in bytes {
+                write!(out, "{byte:02x}")?;
+            }
+            out.write_all(b"', 'hex')")?;
+        }
         Cell::Bytes(bytes) => sql_hex(out, bytes)?,
         Cell::Text(text)
         | Cell::Date(text)
         | Cell::DateTime(text)
         | Cell::Time(text)
         | Cell::Json(text) => {
+            if engine == Engine::PostgreSql {
+                ensure!(!text.contains('\0'), "PostgreSQL text cannot contain NUL.");
+            }
             if text
                 .bytes()
                 .any(|byte| byte == b'\\' || byte.is_ascii_control())
             {
-                // Hex avoids MySQL's mode-dependent backslash escapes.
-                out.write_all(b"CONVERT(")?;
-                sql_hex(out, text.as_bytes())?;
-                out.write_all(b" USING utf8mb4)")?;
+                match engine {
+                    Engine::MySql => {
+                        out.write_all(b"CONVERT(")?;
+                        sql_hex(out, text.as_bytes())?;
+                        out.write_all(b" USING utf8mb4)")?;
+                    }
+                    Engine::Sqlite => {
+                        out.write_all(b"CAST(")?;
+                        sql_hex(out, text.as_bytes())?;
+                        out.write_all(b" AS TEXT)")?;
+                    }
+                    Engine::PostgreSql => {
+                        out.write_all(b"E'")?;
+                        for byte in text.bytes() {
+                            if matches!(byte, b'\\' | b'\'') {
+                                out.write_all(b"\\")?;
+                            }
+                            out.write_all(&[byte])?;
+                        }
+                        out.write_all(b"'")?;
+                    }
+                }
             } else {
                 out.write_all(b"'")?;
                 for part in text.split_inclusive('\'') {
@@ -336,7 +374,14 @@ mod tests {
         ];
         for (format, delimiter) in [(ExportFormat::Csv, b','), (ExportFormat::Tsv, b'\t')] {
             let mut out = Vec::new();
-            write_results(&format, &mut out, &names, [row.iter()].into_iter()).unwrap();
+            write_results(
+                &format,
+                Engine::MySql,
+                &mut out,
+                &names,
+                [row.iter()].into_iter(),
+            )
+            .unwrap();
             let mut reader = csv::ReaderBuilder::new()
                 .delimiter(delimiter)
                 .from_reader(out.as_slice());
@@ -380,6 +425,7 @@ mod tests {
         let mut out = Vec::new();
         write_results(
             &ExportFormat::Json,
+            Engine::MySql,
             &mut out,
             &names,
             [row.iter()].into_iter(),
@@ -399,6 +445,7 @@ mod tests {
         out.clear();
         write_results(
             &ExportFormat::Json,
+            Engine::MySql,
             &mut out,
             &names,
             std::iter::empty::<std::slice::Iter<'_, Cell>>(),
@@ -416,6 +463,7 @@ mod tests {
         let mut out = Vec::new();
         write_results(
             &ExportFormat::Sql("say`hi".into()),
+            Engine::MySql,
             &mut out,
             &["a`b", "null"],
             [row.iter()].into_iter(),
@@ -426,8 +474,15 @@ mod tests {
             "INSERT INTO `say``hi` (`a``b`, `null`) VALUES ('Dún O''Connor 🐬', NULL);\n"
         );
         assert!(check_sql_names("target", &["same", "SAME"]).is_err());
-        assert!(sql_cell(&mut Vec::new(), &Cell::Decimal("1); SELECT 2".into())).is_err());
-        assert!(sql_cell(&mut Vec::new(), &Cell::Decimal("-+1".into())).is_err());
+        assert!(
+            sql_cell(
+                &mut Vec::new(),
+                &Cell::Decimal("1); SELECT 2".into()),
+                Engine::MySql
+            )
+            .is_err()
+        );
+        assert!(sql_cell(&mut Vec::new(), &Cell::Decimal("-+1".into()), Engine::MySql).is_err());
     }
 
     #[tokio::test]
@@ -447,6 +502,7 @@ mod tests {
         let mut out = Vec::new();
         write_results(
             &ExportFormat::Sql("export`roundtrip".into()),
+            Engine::MySql,
             &mut out,
             &names,
             [row.iter()].into_iter(),

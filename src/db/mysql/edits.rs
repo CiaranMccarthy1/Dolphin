@@ -85,6 +85,8 @@ async fn run_statements(conn: &mut Conn, plan: &EditPlan) -> Result<(), ConnectE
 
     let (engine, columns, indexes) = table_layout(conn, &plan.table).await?;
     let live = Inspection {
+        engine_kind: crate::storage::Engine::MySql,
+        editable: true,
         engine,
         columns,
         indexes,

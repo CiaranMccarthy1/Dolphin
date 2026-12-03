@@ -89,3 +89,87 @@ pub(crate) fn token_in_mode(
         _ => (Symbol, at + 1, None),
     }
 }
+
+pub(crate) fn dialect_token(
+    sql: &str,
+    at: usize,
+    engine: crate::storage::Engine,
+) -> (Token, usize) {
+    use crate::storage::Engine;
+    let bytes = sql.as_bytes();
+    let rest = &bytes[at..];
+    match rest {
+        [b'#', ..] => return (Token::Symbol, at + 1),
+        [b'-', b'-', ..] => {
+            return (
+                Token::Comment,
+                at + rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len()),
+            );
+        }
+        [b'[', ..] if engine == Engine::Sqlite => {
+            return (
+                Token::Identifier,
+                rest.iter()
+                    .position(|&b| b == b']')
+                    .map_or(bytes.len(), |end| at + end + 1),
+            );
+        }
+        [b'/', b'*', ..] if engine == Engine::PostgreSql => {
+            let mut end = at + 2;
+            let mut depth = 1;
+            while end + 1 < bytes.len() {
+                match &bytes[end..end + 2] {
+                    b"/*" => {
+                        depth += 1;
+                        end += 2;
+                    }
+                    b"*/" => {
+                        depth -= 1;
+                        end += 2;
+                        if depth == 0 {
+                            return (Token::Comment, end);
+                        }
+                    }
+                    _ => end += 1,
+                }
+            }
+            return (Token::Comment, bytes.len());
+        }
+        [b'$', ..] if engine == Engine::PostgreSql => {
+            if let Some(end) = rest[1..]
+                .iter()
+                .position(|&b| b != b'_' && !b.is_ascii_alphanumeric() && b < 128)
+                && rest[end + 1] == b'$'
+                && !rest[1].is_ascii_digit()
+            {
+                let tag = &sql[at..at + end + 2];
+                let body = at + tag.len();
+                return (
+                    Token::String,
+                    sql[body..]
+                        .find(tag)
+                        .map_or(bytes.len(), |end| body + end + tag.len()),
+                );
+            }
+        }
+        [b'e' | b'E', b'\'', ..] if engine == Engine::PostgreSql => {
+            let (_, end, _) = token_in_mode(bytes, at + 1, None, true, true);
+            return (Token::String, end);
+        }
+        [b'`', ..] if engine == Engine::PostgreSql => return (Token::Symbol, at + 1),
+        _ => {}
+    }
+    let (mut kind, mut end, _) = token_in_mode(bytes, at, None, false, true);
+    if kind == Token::ExecutableComment {
+        kind = Token::Comment;
+    }
+    if matches!(kind, Token::Word | Token::Number) {
+        while bytes
+            .get(end)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || *b >= 128)
+        {
+            end += 1;
+        }
+    }
+    (kind, end)
+}

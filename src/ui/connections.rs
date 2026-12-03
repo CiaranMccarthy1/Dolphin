@@ -5,6 +5,8 @@ use zeroize::Zeroizing;
 
 use crate::app::{Activity, App, Command, Notice, PasswordInput, PasswordStore, Profile, SslMode};
 
+use crate::storage::Engine;
+
 pub(super) enum Dialog {
     Edit {
         title: &'static str,
@@ -127,10 +129,16 @@ pub(super) fn list(ui: &mut egui::Ui, profiles: &[Profile]) -> Option<Action> {
                         dialog = Some(Action::Connect(profile.clone()));
                     }
                 });
-                ui.label(format!(
-                    "{} · {}:{}",
-                    profile.user, profile.host, profile.port
-                ));
+                ui.label(match profile.engine {
+                    Engine::Sqlite => format!("SQLite · {}", profile.database),
+                    engine => format!(
+                        "{} · {}@{}:{}",
+                        engine.label(),
+                        profile.user,
+                        profile.host,
+                        profile.port
+                    ),
+                });
                 ui.horizontal(|ui| {
                     if ui.button("Connect").clicked() {
                         dialog = Some(Action::Connect(profile.clone()));
@@ -165,31 +173,77 @@ fn fields(ui: &mut egui::Ui, profile: &mut Profile, input: &mut PasswordInput) {
             ui.text_edit_singleline(&mut profile.name);
             ui.end_row();
 
-            ui.label("Host");
-            ui.text_edit_singleline(&mut profile.host);
-            ui.end_row();
-
-            ui.label("Port");
-            ui.add(egui::DragValue::new(&mut profile.port).range(1..=u16::MAX));
-            ui.end_row();
-
-            ui.label("User");
-            ui.text_edit_singleline(&mut profile.user);
-            ui.end_row();
-
-            ui.label("Default schema");
-            ui.text_edit_singleline(&mut profile.schema);
-            ui.end_row();
-
-            ui.label("SSL mode");
-            egui::ComboBox::from_id_salt("ssl_mode")
-                .selected_text(profile.ssl_mode.as_str())
+            ui.label("Engine");
+            let previous = profile.engine;
+            egui::ComboBox::from_id_salt("engine")
+                .selected_text(profile.engine.label())
                 .show_ui(ui, |ui| {
-                    for mode in SslMode::ALL {
-                        ui.selectable_value(&mut profile.ssl_mode, mode, mode.as_str());
+                    for engine in Engine::ALL {
+                        ui.selectable_value(&mut profile.engine, engine, engine.label());
                     }
                 });
             ui.end_row();
+
+            if profile.engine != previous {
+                profile.port = if profile.engine == Engine::PostgreSql {
+                    5432
+                } else {
+                    3306
+                };
+                profile.database.clear();
+                profile.schema.clear();
+                profile.ssl_mode = SslMode::Preferred;
+            }
+
+            if profile.engine == Engine::Sqlite {
+                ui.label("Database file");
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut profile.database);
+                    if ui.button("Browse…").clicked()
+                        && let Some(path) = rfd::FileDialog::new().pick_file()
+                        && let Some(path) = path.to_str()
+                    {
+                        profile.database = path.to_owned();
+                    }
+                });
+                ui.end_row();
+            } else {
+                ui.label("Host");
+                ui.text_edit_singleline(&mut profile.host);
+                ui.end_row();
+
+                ui.label("Port");
+                ui.add(egui::DragValue::new(&mut profile.port).range(1..=u16::MAX));
+                ui.end_row();
+
+                ui.label("User");
+                ui.text_edit_singleline(&mut profile.user);
+                ui.end_row();
+
+                if profile.engine == Engine::PostgreSql {
+                    ui.label("Database");
+                    ui.text_edit_singleline(&mut profile.database);
+                    ui.end_row();
+                }
+
+                ui.label("Default schema");
+                ui.text_edit_singleline(&mut profile.schema);
+                ui.end_row();
+
+                ui.label("SSL mode");
+                egui::ComboBox::from_id_salt("ssl_mode")
+                    .selected_text(profile.ssl_mode.as_str())
+                    .show_ui(ui, |ui| {
+                        for mode in SslMode::ALL {
+                            if profile.engine == Engine::MySql
+                                || !matches!(mode, SslMode::Required | SslMode::VerifyCa)
+                            {
+                                ui.selectable_value(&mut profile.ssl_mode, mode, mode.as_str());
+                            }
+                        }
+                    });
+                ui.end_row();
+            }
 
             ui.label("Timeout (seconds)");
             ui.add(egui::DragValue::new(&mut profile.timeout_seconds).range(1..=u32::MAX));
@@ -203,6 +257,10 @@ fn fields(ui: &mut egui::Ui, profile: &mut Profile, input: &mut PasswordInput) {
                 }
             });
             ui.end_row();
+
+            if profile.engine == Engine::Sqlite {
+                return;
+            }
 
             let saved = profile.credential.map(|credential| credential.store);
             ui.label("Password");

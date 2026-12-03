@@ -8,7 +8,10 @@ use crate::app::editor::completion::{self, Context, Suggestion};
 use crate::app::editor::{Draft, sql};
 use crate::app::library::Snippet;
 
+use crate::storage::Engine;
+
 pub(super) struct Sources<'a> {
+    pub engine: Engine,
     pub schema: &'a str,
     pub metadata: Option<&'a Browser>,
     pub snippets: &'a [Snippet],
@@ -101,7 +104,7 @@ impl Popup {
                     let hovered = output.galley.cursor_from_pos(pointer - output.galley_pos);
                     let at = sql::char_byte(&draft.text, hovered.index.into());
                     if let Some((name, sql_type)) =
-                        completion::column_hint(&draft.text, at, schema, metadata)
+                        completion::column_hint(&draft.text, at, sources.engine, schema, metadata)
                     {
                         ui.strong(name);
                         ui.monospace(sql_type);
@@ -116,7 +119,7 @@ impl Popup {
         let mut load = None;
         if explicit || response.changed() {
             self.close();
-            if let Some(context) = completion::context(&draft.text, cursor) {
+            if let Some(context) = completion::context(&draft.text, cursor, sources.engine) {
                 let found =
                     completion::suggestions(&context, schema, sources.metadata, sources.snippets);
                 load = found.load;

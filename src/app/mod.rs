@@ -19,7 +19,8 @@ use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSend
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::db::{DbBackend, MySql};
+use crate::db::{DbBackend, MySql, PostgreSql, Sqlite};
+use crate::storage::Engine;
 use crate::storage::{Storage, Workspace};
 
 pub(crate) use crate::storage::{
@@ -30,7 +31,7 @@ use sessions::{SessionCommand, SessionEvent};
 
 pub(crate) enum Command {
     SaveEditor(u64, Workspace),
-    FormatSql(Uuid, String),
+    FormatSql(Uuid, String, Engine),
     HistoryLimit(usize),
     ChangeSnippet(library::SnippetChange),
     Export(export::Export),
@@ -483,11 +484,11 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
                 });
                 continue;
             }
-            Command::FormatSql(id, source) => {
+            Command::FormatSql(id, source, engine) => {
                 let events = events.clone();
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        let formatted = editor::intelligence::format_sql(&source)?;
+                        let formatted = editor::intelligence::format_sql(&source, engine)?;
                         Ok((source, formatted))
                     })
                     .await
@@ -505,7 +506,10 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
                 Event::EditorSaved(revision, result)
             }
             Command::Save(profile, input) => Event::Changed(tokio::task::block_in_place(|| {
-                MySql::connection_url(&profile)?;
+                profile.validate()?;
+                if profile.engine == Engine::MySql {
+                    MySql::connection_url(&profile)?;
+                }
                 let warning = storage.save(profile, &input)?;
                 Ok((storage.profiles().to_vec(), warning))
             })),
@@ -519,7 +523,13 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
                     Ok(password) => tokio::select! {
                         biased;
                         _ = canceled => Event::TestCanceled,
-                        result = MySql::test_connection(&profile, &password) => Event::Tested(result.map_err(Into::into)),
+                        result = async {
+                            match profile.engine {
+                                Engine::MySql => MySql::test_connection(&profile, &password).await,
+                                Engine::PostgreSql => PostgreSql::test_connection(&profile, &password).await,
+                                Engine::Sqlite => Sqlite::test_connection(&profile, &password).await,
+                            }
+                        } => Event::Tested(result.map_err(Into::into)),
                     },
                     Err(error) => Event::Tested(Err(error)),
                 }

@@ -52,9 +52,40 @@ pub(super) fn lex(sql: &str, escapes: bool, ansi_quotes: bool) -> impl Iterator<
     })
 }
 
+pub(super) fn dialect_lex(
+    sql: &str,
+    engine: crate::storage::Engine,
+) -> impl Iterator<Item = Lexeme<'_>> {
+    let mut at = 0;
+    let mut mysql = lex(sql, true, false);
+    std::iter::from_fn(move || {
+        if engine == crate::storage::Engine::MySql {
+            return mysql.next();
+        }
+        if at == sql.len() {
+            return None;
+        }
+        let start = at;
+        let (kind, end) = crate::db::lex::dialect_token(sql, start, engine);
+        at = end;
+        Some(Lexeme {
+            kind,
+            text: &sql[start..end],
+            range: start..end,
+        })
+    })
+}
+
 pub(super) fn name(text: &str) -> String {
     if let Some(inner) = text.strip_prefix('`') {
         inner.strip_suffix('`').unwrap_or(inner).replace("``", "`")
+    } else if let Some(inner) = text.strip_prefix('"') {
+        inner
+            .strip_suffix('"')
+            .unwrap_or(inner)
+            .replace(r#""""#, r#"""#)
+    } else if let Some(inner) = text.strip_prefix('[') {
+        inner.strip_suffix(']').unwrap_or(inner).to_owned()
     } else {
         text.to_owned()
     }
@@ -119,6 +150,30 @@ pub(in crate::app) fn effects(sql: &str) -> Effects {
     effects
 }
 
+pub(in crate::app) fn dialect_effects(sql: &str, engine: crate::storage::Engine) -> Effects {
+    use crate::storage::Engine;
+    if engine == Engine::MySql {
+        return effects(sql);
+    }
+    let tokens: Vec<_> = dialect_lex(sql, engine)
+        .filter(|token| !matches!(token.kind, Token::Space | Token::Comment))
+        .collect();
+    let mut effects = Effects::default();
+    inspect(tokens.iter(), &mut effects);
+    if tokens.first().is_some_and(|token| token.keyword("with")) {
+        // Writable PostgreSQL CTEs can modify rows before the outer statement.
+        effects.unfiltered_write |= engine == Engine::PostgreSql
+            && tokens
+                .iter()
+                .any(|token| token.keyword("update") || token.keyword("delete"));
+    }
+    effects.ddl |= tokens
+        .first()
+        .is_some_and(|token| token.keyword("attach") || token.keyword("detach"));
+    effects.schema = None;
+    effects
+}
+
 fn significant(sql: &str, escapes: bool, ansi_quotes: bool) -> Vec<Lexeme<'_>> {
     lex(sql, escapes, ansi_quotes)
         .filter(|t| !matches!(t.kind, Token::Space | Token::Comment))
@@ -175,33 +230,44 @@ fn inspect_root(root: &[&Lexeme<'_>], effects: &mut Effects) {
     }
 }
 
-pub(in crate::app) fn format_sql(sql: &str) -> anyhow::Result<String> {
+pub(in crate::app) fn format_sql(
+    sql: &str,
+    engine: crate::storage::Engine,
+) -> anyhow::Result<String> {
     anyhow::ensure!(
-        !lex(sql, true, false).any(|token| {
-            token.keyword("delimiter")
-                && sql[..token.range.start]
-                    .rsplit('\n')
-                    .next()
-                    .is_some_and(|line| line.trim().is_empty())
-        }),
+        engine != crate::storage::Engine::MySql
+            || !lex(sql, true, false).any(|token| {
+                token.keyword("delimiter")
+                    && sql[..token.range.start]
+                        .rsplit('\n')
+                        .next()
+                        .is_some_and(|line| line.trim().is_empty())
+            }),
         "Formatting custom DELIMITER scripts is currently unavailable."
     );
     let formatted = sqlformat::format(
         sql,
         &sqlformat::QueryParams::None,
-        &sqlformat::FormatOptions::default(),
+        &sqlformat::FormatOptions {
+            dialect: if engine == crate::storage::Engine::PostgreSql {
+                sqlformat::Dialect::PostgreSql
+            } else {
+                sqlformat::Dialect::Generic
+            },
+            ..Default::default()
+        },
     );
     // Refuse to replace a draft if the formatter changes any non-whitespace tokens.
     anyhow::ensure!(
-        format_fingerprint(sql) == format_fingerprint(&formatted),
+        format_fingerprint(sql, engine) == format_fingerprint(&formatted, engine),
         "Formatting would change SQL tokens. The draft was kept."
     );
     Ok(formatted)
 }
 
-fn format_fingerprint(source: &str) -> Vec<(&str, bool)> {
+fn format_fingerprint(source: &str, engine: crate::storage::Engine) -> Vec<(&str, bool)> {
     let mut previous: Option<Lexeme<'_>> = None;
-    lex(source, true, false)
+    dialect_lex(source, engine)
         .filter(|token| token.kind != Token::Space)
         .map(|token| {
             let joined = previous.as_ref().is_some_and(|prior| {
@@ -281,9 +347,13 @@ mod tests {
         }
         assert!(!effects("SELECT 'DROP TABLE t'").ddl);
         assert_eq!(effects("USE `a``b`").schema.as_deref(), Some("a`b"));
-        let formatted = format_sql("SELECT id,name FROM `na``me` WHERE id=2;").unwrap();
+        let formatted = format_sql(
+            "SELECT id,name FROM `na``me` WHERE id=2;",
+            crate::storage::Engine::MySql,
+        )
+        .unwrap();
         assert!(formatted.contains('\n'));
         assert!(formatted.contains("`na``me`"));
-        assert!(format_sql("DELIMITER $$\nSELECT 1$$").is_err());
+        assert!(format_sql("DELIMITER $$\nSELECT 1$$", crate::storage::Engine::MySql).is_err());
     }
 }

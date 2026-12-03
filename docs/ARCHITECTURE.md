@@ -8,6 +8,8 @@ flowchart LR
     Worker --> Session["One task per connection"]
     Session --> Backend["DbBackend"]
     Backend --> MySQL["MySQL and MariaDB"]
+    Backend --> PostgreSQL
+    Backend --> SQLite
     Worker --> Storage["Profiles, drafts, history, and secrets"]
 ```
 
@@ -20,8 +22,10 @@ flowchart LR
   worker owns filesystem operations and delegates blocking work to Tokio's
   blocking pool.
 - `src/db` defines `DbBackend`, the catalog, and typed query events. `MySql`
-  supplies MySQL and MariaDB support through `mysql_async` and rustls. The
-  backend owns SQL construction for catalog queries, browsing, and editing.
+  supplies MySQL and MariaDB support through `mysql_async`. PostgreSQL uses
+  `tokio-postgres`. Both network drivers use rustls. SQLite uses bundled SQLite
+  through `rusqlite` on Tokio's blocking pool with each session serialized.
+  Backends own catalog queries, browsing, and editing.
 - `src/storage` locates XDG state and config directories, atomically writes
   preferences and drafts, and retrieves credentials from Secret Service or
   the explicitly enabled age-encrypted store.
@@ -42,10 +46,9 @@ bounded event channel and retained row cap constrain buffering. A paused
 query keeps its cursor for **Load more**. The grid formats visible cells as it
 renders them.
 
-A SQL query can be interrupted with `KILL QUERY` on a control connection.
+MySQL and MariaDB interrupt SQL with `KILL QUERY` on a control connection. PostgreSQL sends a protocol cancellation request and SQLite interrupts its worker.
 Dolphin can close the session if interruption cannot be confirmed. Long
-metadata reads use session cancellation. Data edits use a separate connection
-and transaction. They validate the table definition and compare original
+metadata reads use session cancellation. Data edits use a transaction. Network backends use a separate connection for edits. They validate the table definition and compare original
 values with parameterized predicates before committing. A lost commit
 acknowledgment is reported as an unknown outcome.
 

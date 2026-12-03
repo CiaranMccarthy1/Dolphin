@@ -3,10 +3,42 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    #[default]
+    MySql,
+    PostgreSql,
+    Sqlite,
+}
+
+impl Engine {
+    pub(crate) const ALL: [Self; 3] = [Self::MySql, Self::PostgreSql, Self::Sqlite];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MySql => "MySQL / MariaDB",
+            Self::PostgreSql => "PostgreSQL",
+            Self::Sqlite => "SQLite",
+        }
+    }
+
+    pub(crate) fn quote(self, name: &str) -> String {
+        match self {
+            Self::MySql => crate::db::quote_identifier(name),
+            _ => format!(r#""{}""#, name.replace('"', r#""""#)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub(crate) id: Uuid,
     pub name: String,
+    #[serde(default)]
+    pub engine: Engine,
+    #[serde(default)]
+    pub database: String,
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -22,6 +54,8 @@ impl Default for Profile {
         Self {
             id: Uuid::new_v4(),
             name: String::new(),
+            engine: Engine::default(),
+            database: String::new(),
             host: "localhost".into(),
             port: 3306,
             user: String::new(),
@@ -48,13 +82,30 @@ impl Profile {
             !self.name.trim().is_empty(),
             "Enter a name for the connection."
         );
+        ensure!(self.timeout_seconds > 0, "Enter a timeout above zero.");
+        if self.engine != Engine::MySql {
+            ensure!(
+                !self.database.trim().is_empty() && !self.database.contains('\0'),
+                "Enter a database without NUL characters."
+            );
+        }
+        if self.engine == Engine::Sqlite {
+            return Ok(());
+        }
+        if self.engine == Engine::PostgreSql {
+            ensure!(
+                !self.host.trim().is_empty()
+                    && !self.host.starts_with('/')
+                    && !self.host.contains('\0'),
+                "Enter a PostgreSQL host."
+            );
+        }
         ensure!(!self.user.trim().is_empty(), "Enter a database user.");
         ensure!(
             !self.user.contains('\0') && !self.schema.contains('\0'),
             "User and default schema cannot contain NUL characters."
         );
         ensure!(self.port > 0, "Enter a port between 1 and 65535.");
-        ensure!(self.timeout_seconds > 0, "Enter a timeout above zero.");
         Ok(())
     }
 }

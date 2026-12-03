@@ -2,6 +2,8 @@ use super::{Cell, Column};
 
 #[derive(Debug)]
 pub struct Inspection {
+    pub(crate) engine_kind: crate::storage::Engine,
+    pub(crate) editable: bool,
     pub columns: Vec<ColumnInfo>,
     pub engine: Option<String>,
     pub indexes: Vec<IndexPart>,
@@ -99,8 +101,12 @@ impl Inspection {
     }
 
     pub fn edit_blocker(&self) -> Option<&'static str> {
-        if self.engine.as_deref() != Some("InnoDB") {
+        if self.engine_kind == crate::storage::Engine::MySql
+            && self.engine.as_deref() != Some("InnoDB")
+        {
             Some("Read-only. Data editing requires an InnoDB table.")
+        } else if !self.editable {
+            Some("Read-only. This object cannot be edited.")
         } else if self.unique_keys().next().is_none() {
             Some("Read-only. Data editing requires a primary key or a unique index on columns.")
         } else {
@@ -126,6 +132,7 @@ impl ColumnInfo {
         self.generation.is_empty()
             && !self.extra.contains("VIRTUAL GENERATED")
             && !self.extra.contains("STORED GENERATED")
+            && self.extra != "IDENTITY ALWAYS"
             && !matches!(
                 self.kind(),
                 "geometry"

@@ -4,6 +4,7 @@ use crate::app::Notice;
 use crate::app::edits::{ColumnInfo, EditPlan, MAX_INPUT, MAX_STAGED, RowChanges, RowEdit};
 use crate::app::inspector::{Inspector, Request};
 use crate::app::results::{Cell, cell_text};
+use crate::storage::Engine;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputMode {
@@ -52,17 +53,54 @@ impl Input {
         }
     }
 
-    fn parse(&self, column: &ColumnInfo) -> anyhow::Result<Option<Cell>> {
+    fn parse(
+        &self,
+        column: &ColumnInfo,
+        engine: Engine,
+        original: Option<&Cell>,
+    ) -> anyhow::Result<Option<Cell>> {
         match self.mode {
             InputMode::Value => {
                 anyhow::ensure!(
                     self.text.len() <= MAX_INPUT,
                     "A staged value can contain up to 64 KiB of input."
                 );
-                column.parse_value(&self.text).map(Some)
+                let value = match engine {
+                    Engine::MySql => column.parse_value(&self.text)?,
+                    Engine::PostgreSql | Engine::Sqlite
+                        if matches!(original, Some(Cell::Bytes(_)))
+                            || column.sql_type.eq_ignore_ascii_case("blob")
+                            || column.sql_type.eq_ignore_ascii_case("bytea") =>
+                    {
+                        let hex = self.text.trim();
+                        let normalized = hex
+                            .strip_prefix("0X")
+                            .or_else(|| hex.strip_prefix(r"\x"))
+                            .unwrap_or(hex);
+                        let hex = if normalized.len() == hex.len() {
+                            hex.to_owned()
+                        } else {
+                            format!("0x{normalized}")
+                        };
+                        let mut binary = column.clone();
+                        binary.sql_type = "blob".into();
+                        binary.parse_value(&hex)?
+                    }
+                    Engine::PostgreSql => Cell::Text(self.text.clone()),
+                    Engine::Sqlite if matches!(original, Some(Cell::Int(_))) => {
+                        Cell::Int(self.text.trim().parse()?)
+                    }
+                    Engine::Sqlite if matches!(original, Some(Cell::Float(_))) => {
+                        let value: f64 = self.text.trim().parse()?;
+                        anyhow::ensure!(value.is_finite(), "Enter a finite number.");
+                        Cell::Float(value)
+                    }
+                    Engine::Sqlite => Cell::Text(self.text.clone()),
+                };
+                Ok(Some(value))
             }
             InputMode::Null => {
-                column.validate_value(&Cell::Null)?;
+                anyhow::ensure!(column.nullable, "This column requires a value.");
                 Ok(Some(Cell::Null))
             }
             InputMode::Default => Ok(None),
@@ -172,7 +210,7 @@ impl Dialog {
                     ui.heading(format!("Edit {}", meta.name));
                     input.show(ui, meta, false);
                     if ui.button("Stage change").clicked() {
-                        let result = input.parse(meta).and_then(|value| {
+                        let result = input.parse(meta, info.engine_kind, Some(&page.result.rows.get(*row)[*column])).and_then(|value| {
                             if let Some(value) = value {
                                 tab.edits.stage_cell(*row, *column, value, &page.result.rows.get(*row)[*column])?;
                             }
@@ -203,7 +241,7 @@ impl Dialog {
                         let values = inputs.iter().zip(&info.columns).enumerate()
                             .filter(|(_, (_, meta))| meta.writable())
                             .try_fold(RowChanges::new(), |mut values, (i, (input, meta))| {
-                                if let Some(value) = input.parse(meta)? {
+                                if let Some(value) = input.parse(meta, info.engine_kind, None)? {
                                     values.insert(i, value);
                                 }
                                 Ok::<_, anyhow::Error>(values)

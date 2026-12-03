@@ -18,7 +18,32 @@ pub(crate) enum Run {
 }
 
 impl Run {
-    pub(super) fn prepare(self, text: &str) -> (Vec<String>, String) {
+    pub(super) fn prepare(
+        self,
+        text: &str,
+        engine: crate::storage::Engine,
+    ) -> (Vec<String>, String) {
+        if engine != crate::storage::Engine::MySql {
+            return match self {
+                Self::Statement(at) => {
+                    let ranges = sql::dialect_ranges(text, engine);
+                    let index = ranges.partition_point(|range| range.end <= at);
+                    let Some(range) = ranges.get(index).or_else(|| ranges.last()) else {
+                        return Default::default();
+                    };
+                    let source = text[range.clone()].trim().to_owned();
+                    (vec![source.clone()], source)
+                }
+                Self::Selection(range) => {
+                    let source = &text[range];
+                    let statements = sql::dialect_ranges(source, engine)
+                        .into_iter()
+                        .map(|range| source[range].trim().to_owned())
+                        .collect();
+                    (statements, source.to_owned())
+                }
+            };
+        }
         let (statements, source, delimiter) = match self {
             Self::Statement(at) => {
                 let Some((statement, delimiter)) = sql::at_cursor(text, at) else {
@@ -48,7 +73,11 @@ impl App {
             let source = tab.text.clone();
             self.format_pending = Some(id);
             self.format_notice = None;
-            self.dispatch(Command::FormatSql(id, source));
+            let engine = tab
+                .profile
+                .and_then(|id| self.profiles.iter().find(|p| p.id == id))
+                .map_or(crate::storage::Engine::MySql, |profile| profile.engine);
+            self.dispatch(Command::FormatSql(id, source, engine));
         }
     }
 
@@ -180,23 +209,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn splits_postgresql_dollar_quotes_and_sqlite_triggers() {
+        use crate::storage::Engine;
+
+        for (engine, script) in [
+            (
+                Engine::PostgreSql,
+                "DO $body$ BEGIN RAISE NOTICE 'hi;'; END $body$; SELECT 1;",
+            ),
+            (
+                Engine::Sqlite,
+                "CREATE TRIGGER t AFTER INSERT ON a BEGIN INSERT INTO b VALUES (';'); DELETE FROM c; END; SELECT 1;",
+            ),
+        ] {
+            let (statements, _) = Run::Selection(0..script.len()).prepare(script, engine);
+            assert_eq!(statements.len(), 2);
+            assert_eq!(statements[1], "SELECT 1;");
+        }
+    }
+
+    #[test]
     fn history_replays_only_the_selected_sql_with_its_delimiter() {
         let text = "SELECT 0;\nDELIMITER $$\nCREATE PROCEDURE example() BEGIN SELECT 1; SELECT 2; END$$\nCALL example()$$\nDELIMITER ;\nSELECT 3;";
         let first = text.find("CREATE PROCEDURE").unwrap();
         let second = text.find("CALL").unwrap();
-        let (statements, captured) = Run::Statement(first).prepare(text);
+        let (statements, captured) =
+            Run::Statement(first).prepare(text, crate::storage::Engine::MySql);
         assert_eq!(statements.len(), 1);
         assert!(captured.starts_with("DELIMITER $$"));
         assert_eq!(
-            Run::Selection(0..captured.len()).prepare(&captured).0,
+            Run::Selection(0..captured.len())
+                .prepare(&captured, crate::storage::Engine::MySql)
+                .0,
             statements
         );
 
-        let (statements, captured) = Run::Selection(first..second).prepare(text);
+        let (statements, captured) =
+            Run::Selection(first..second).prepare(text, crate::storage::Engine::MySql);
         assert_eq!(statements.len(), 1);
         assert!(!captured.contains("CALL"));
         assert_eq!(
-            Run::Selection(0..captured.len()).prepare(&captured).0,
+            Run::Selection(0..captured.len())
+                .prepare(&captured, crate::storage::Engine::MySql)
+                .0,
             statements
         );
     }

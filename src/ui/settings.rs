@@ -109,7 +109,7 @@ impl SettingsView {
                 ui.set_min_width(315.0);
                 ui.heading("Dolphin SQL");
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                ui.label("A native MySQL and MariaDB client for Linux.");
+                ui.label("A native SQL client for Linux.");
                 ui.label("MIT license");
                 ui.hyperlink_to("Source and issues", env!("CARGO_PKG_REPOSITORY"));
                 ui.button("Close").clicked()

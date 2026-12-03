@@ -179,14 +179,18 @@ impl Dolphin {
             if tab.profile.is_none() && before.is_some() {
                 tab.schema.clear();
             }
-            changed |= ui
-                .add(
-                    TextEdit::singleline(&mut tab.schema)
-                        .hint_text("Session default schema")
-                        .desired_width(140.0),
-                )
-                .on_hover_text("Default schema for queries in this tab")
-                .changed();
+            if !self.app.profiles.iter().any(|profile| {
+                Some(profile.id) == tab.profile && profile.engine == crate::storage::Engine::Sqlite
+            }) {
+                changed |= ui
+                    .add(
+                        TextEdit::singleline(&mut tab.schema)
+                            .hint_text("Session default schema")
+                            .desired_width(140.0),
+                    )
+                    .on_hover_text("Default schema for queries in this tab")
+                    .changed();
+            }
             if session.is_none()
                 && let Some(profile) = name
                 && ui.button("Connect").clicked()
@@ -238,6 +242,11 @@ impl Dolphin {
             (run_button, all_button),
             self.dialog.is_none(),
             completion::Sources {
+                engine: session
+                    .as_deref()
+                    .map(|session| &session.profile)
+                    .or(name)
+                    .map_or(crate::storage::Engine::MySql, |profile| profile.engine),
                 schema: session.as_deref().map_or_else(
                     || name.map_or("", |profile| profile.schema.as_str()),
                     |session| session.schema.as_str(),

@@ -166,6 +166,40 @@ pub(crate) fn keyword(word: &str) -> bool {
         .any(|keyword| keyword.eq_ignore_ascii_case(word))
 }
 
+pub(super) fn dialect_ranges(sql: &str, engine: crate::storage::Engine) -> Vec<Range<usize>> {
+    use crate::db::lex::dialect_token;
+    use crate::storage::Engine;
+
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    let mut code = false;
+    while at < sql.len() {
+        let (kind, next) = dialect_token(sql, at, engine);
+        if &sql[at..next] == ";" {
+            let complete = engine != Engine::Sqlite
+                || std::ffi::CString::new(&sql[start..next]).is_ok_and(|candidate| {
+                    // SQLite checks trigger bodies as well as ordinary statement boundaries.
+                    unsafe { rusqlite::ffi::sqlite3_complete(candidate.as_ptr()) != 0 }
+                });
+            if complete {
+                if code {
+                    ranges.push(start..next);
+                }
+                start = next;
+                code = false;
+            }
+        } else if !matches!(kind, Token::Comment | Token::Space) {
+            code = true;
+        }
+        at = next;
+    }
+    if code {
+        ranges.push(start..sql.len());
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

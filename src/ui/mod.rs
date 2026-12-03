@@ -73,9 +73,10 @@ impl Dolphin {
             && !matches!(session.status, SessionStatus::Lost(_))
         {
             self.app.selected = Some(profile.id);
-        } else if profile
-            .credential
-            .is_some_and(|credential| credential.store == PasswordStore::EncryptedFile)
+        } else if profile.engine != crate::storage::Engine::Sqlite
+            && profile
+                .credential
+                .is_some_and(|credential| credential.store == PasswordStore::EncryptedFile)
         {
             self.dialog = Some(Dialog::Unlock(profile, Default::default()));
         } else {

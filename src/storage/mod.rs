@@ -22,7 +22,7 @@ pub(crate) use editor::{Draft, Workspace};
 pub(crate) use library::{HistoryEntry, HistorySnapshot, MAX_HISTORY, Outcome, Snippet};
 pub(crate) use preferences::{EditorFont, FONT_SIZES, MAX_ROWS, Preferences, Theme};
 pub(crate) use profile::{Credential, PasswordInput, PasswordStore};
-pub use profile::{Profile, SslMode};
+pub use profile::{Engine, Profile, SslMode};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Connections {
@@ -84,6 +84,9 @@ impl Storage {
     }
 
     pub fn password(&self, profile: &Profile, input: PasswordInput) -> Result<Zeroizing<String>> {
+        if profile.engine == Engine::Sqlite {
+            return Ok(Zeroizing::default());
+        }
         if !input.password.is_empty() || input.clear {
             return Ok(input.password);
         }
@@ -101,7 +104,9 @@ impl Storage {
             .find(|saved| saved.id == profile.id);
         let old = existing.as_ref().and_then(|saved| saved.credential);
 
-        let new = if !input.password.is_empty() {
+        let new = if profile.engine == Engine::Sqlite {
+            None
+        } else if !input.password.is_empty() {
             let credential = Credential {
                 id: Uuid::new_v4(),
                 store: input.store,
@@ -221,7 +226,16 @@ mod tests {
         };
         let text = toml::to_string_pretty(&original).unwrap();
         let decoded: Connections = toml::from_str(&text).unwrap();
-        assert_eq!(decoded.profiles, [profile]);
+        assert_eq!(decoded.profiles, std::slice::from_ref(&profile));
+        let legacy = text
+            .lines()
+            .filter(|line| !line.starts_with("engine =") && !line.starts_with("database ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            toml::from_str::<Connections>(&legacy).unwrap().profiles,
+            [profile]
+        );
     }
 
     #[test]

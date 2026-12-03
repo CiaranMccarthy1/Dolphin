@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 use anyhow::{Result, anyhow, ensure};
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
 
-use super::{Cell, ColumnInfo, EditContext, Inspection, Table, quote_identifier};
+use super::{Cell, ColumnInfo, EditContext, Inspection, Table, table_name};
+use crate::storage::Engine;
 
 pub type RowChanges = BTreeMap<usize, Cell>;
 
@@ -18,6 +19,7 @@ pub enum Mutation {
 }
 
 pub struct EditPlan {
+    engine: Engine,
     pub(super) table: Table,
     pub(super) context: EditContext,
     pub(super) columns: Vec<ColumnInfo>,
@@ -46,16 +48,13 @@ impl EditPlan {
         if let Some(reason) = info.edit_blocker() {
             anyhow::bail!("{reason}");
         }
-        let target = format!(
-            "{}.{}",
-            quote_identifier(&table.schema),
-            quote_identifier(&table.name)
-        );
+        let target = table_name(info.engine_kind, table);
         let statements = changes
             .into_iter()
             .map(|change| statement(&target, info, change))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            engine: info.engine_kind,
             table: table.clone(),
             context: context.clone(),
             columns: info.columns.clone(),
@@ -67,12 +66,38 @@ impl EditPlan {
         })
     }
 
+    pub(super) fn check(&self, info: &Inspection) -> Result<()> {
+        let keys: Vec<Vec<_>> = info
+            .unique_keys()
+            .map(|key| key.into_iter().map(str::to_owned).collect())
+            .collect();
+        ensure!(
+            info.edit_blocker().is_none() && info.columns == self.columns && keys == self.keys,
+            "The table definition changed. Reload before editing."
+        );
+        Ok(())
+    }
+
     pub fn preview(&self) -> Result<String> {
-        let mut sql = String::from("START TRANSACTION;\n\n");
+        let mut sql = String::from(if self.engine == Engine::Sqlite {
+            "BEGIN;\n\n"
+        } else {
+            "START TRANSACTION;\n\n"
+        });
         for statement in &self.statements {
             let _ = writeln!(sql, "{};", statement.sql);
             for (index, cell) in statement.params.iter().enumerate() {
-                writeln!(sql, "-- ?{} = {}", index + 1, parameter_preview(cell))?;
+                writeln!(
+                    sql,
+                    "-- {}{} = {}",
+                    if self.engine == Engine::PostgreSql {
+                        "$"
+                    } else {
+                        "?"
+                    },
+                    index + 1,
+                    parameter_preview(cell)
+                )?;
                 ensure!(
                     sql.len() <= 512 * 1024,
                     "The SQL preview exceeds 512 KiB. Stage fewer changes at once."
@@ -125,23 +150,49 @@ fn values(info: &Inspection, inputs: RowChanges) -> Result<(Vec<String>, Vec<Cel
                 .columns
                 .get(index)
                 .ok_or_else(|| anyhow!("The column no longer exists."))?;
-            validate(column, &input)?;
-            Ok((quote_identifier(&column.name), bind_cell(column, input)))
+            let input = match info.engine_kind {
+                Engine::MySql => {
+                    validate(column, &input)?;
+                    bind_cell(column, input)
+                }
+                _ => {
+                    ensure!(column.writable(), "Column {} is read-only.", column.name);
+                    ensure!(
+                        column.nullable || input != Cell::Null,
+                        "Column {} requires a value.",
+                        column.name
+                    );
+                    input
+                }
+            };
+            Ok((info.engine_kind.quote(&column.name), input))
         })
         .collect::<Result<Vec<_>>>()
         .map(|pairs| pairs.into_iter().unzip())
 }
 
 fn statement(target: &str, info: &Inspection, change: Mutation) -> Result<Statement> {
+    let engine = info.engine_kind;
+    let marker = |index: usize| match engine {
+        Engine::PostgreSql => format!("${index}"),
+        _ => "?".into(),
+    };
     let (sql, params, original) = match change {
         Mutation::Insert(inputs) => {
             let (columns, params) = values(info, inputs)?;
-            let marks = vec!["?"; columns.len()].join(", ");
+            let marks = (1..=columns.len())
+                .map(marker)
+                .collect::<Vec<_>>()
+                .join(", ");
             (
-                format!(
-                    "INSERT INTO {target} ({}) VALUES ({marks})",
-                    columns.join(", ")
-                ),
+                if columns.is_empty() && engine != Engine::MySql {
+                    format!("INSERT INTO {target} DEFAULT VALUES")
+                } else {
+                    format!(
+                        "INSERT INTO {target} ({}) VALUES ({marks})",
+                        columns.join(", ")
+                    )
+                },
                 params,
                 None,
             )
@@ -157,7 +208,8 @@ fn statement(target: &str, info: &Inspection, change: Mutation) -> Result<Statem
             );
             let terms = columns
                 .iter()
-                .map(|name| format!("{name} = ?"))
+                .enumerate()
+                .map(|(index, name)| format!("{name} = {}", marker(index + 1)))
                 .collect::<Vec<_>>()
                 .join(", ");
             (
@@ -185,12 +237,48 @@ fn statement(target: &str, info: &Inspection, change: Mutation) -> Result<Statem
         // Direct key predicates let MySQL find the row through the index.
         for (column, cell) in info.columns.iter().zip(&original) {
             if key.contains(&column.name.as_str()) {
-                terms.push(format!("{} <=> ?", quote_identifier(&column.name)));
-                statement.params.push(bind_cell(column, cell.clone()));
+                let name = engine.quote(&column.name);
+                let mark = marker(statement.params.len() + 1);
+                match engine {
+                    Engine::MySql => {
+                        terms.push(format!("{name} <=> {mark}"));
+                        statement.params.push(bind_cell(column, cell.clone()));
+                    }
+                    Engine::Sqlite => {
+                        terms.push(format!("{name} IS {mark}"));
+                        statement.params.push(cell.clone());
+                    }
+                    Engine::PostgreSql => {
+                        terms.push(format!("{name} = {mark}"));
+                        statement.params.push(cell.clone());
+                    }
+                }
             }
         }
         for (column, cell) in info.columns.iter().zip(original) {
-            let name = quote_identifier(&column.name);
+            let name = engine.quote(&column.name);
+            let mark = marker(statement.params.len() + 1);
+            if cell == Cell::Null {
+                terms.push(format!("{name} IS NULL"));
+                continue;
+            }
+            match engine {
+                Engine::Sqlite => {
+                    terms.push(format!("+{name} COLLATE BINARY IS {mark}"));
+                    statement.params.push(cell);
+                    continue;
+                }
+                Engine::PostgreSql => {
+                    if matches!(cell, Cell::Float(_)) {
+                        terms.push(format!("{name} IS NOT DISTINCT FROM {mark}"));
+                    } else {
+                        terms.push(format!("{name}::text COLLATE \"C\" = {mark}"));
+                    }
+                    statement.params.push(cell);
+                    continue;
+                }
+                Engine::MySql => {}
+            }
             let expression = match &cell {
                 Cell::Null => {
                     terms.push(format!("{name} IS NULL"));

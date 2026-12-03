@@ -115,6 +115,8 @@ impl MySql {
             );
         }
         Ok(Inspection {
+            engine_kind: crate::storage::Engine::MySql,
+            editable: true,
             columns,
             engine,
             indexes,

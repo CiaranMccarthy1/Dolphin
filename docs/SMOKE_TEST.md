@@ -1,7 +1,7 @@
 # Linux smoke test
 
 Use the release build and fresh Docker test volumes. The Compose profiles
-both use the database, user, and password `dolphin`. Connect to MySQL at
+use the database, user, and password `dolphin`. Connect to MySQL at
 `127.0.0.1:3307` and MariaDB at `127.0.0.1:3308`. Use a disposable XDG
 config and state directory when exercising deletes or clearing history.
 
@@ -20,7 +20,9 @@ config and state directory when exercising deletes or clearing history.
 
 ## Application
 
-- [ ] Save both fixture profiles. Test a bad password and a valid password.
+- [ ] Open a pre-upgrade MySQL profile and verify its saved credentials and schema.
+- [ ] Add PostgreSQL on `127.0.0.1:5433` and SQLite using an existing temporary database file. Test, save, reopen, and browse both profiles. Run a script, cancel a long query, run another query, page through results, and apply an edit through the inspector.
+- [ ] Save both MySQL and MariaDB fixture profiles. Test a bad password and a valid password.
   Restart Dolphin and connect with both stored passwords.
 - [ ] Set a red color tag on one profile. Open editor and inspector tabs on
   both connections and check their colors, connection labels, schemas, and

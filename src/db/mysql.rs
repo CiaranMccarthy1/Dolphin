@@ -32,6 +32,8 @@ pub enum ConnectError {
     Profile(#[from] anyhow::Error),
     #[error("Connection timed out after {0} s.")]
     Timeout(u32),
+    #[error("{0}")]
+    Disconnected(String),
     #[error("MySQL error {code}: {message}")]
     Server { code: u16, message: String },
     #[error("MySQL connection error: {0}")]
@@ -62,7 +64,8 @@ impl ConnectError {
     pub(crate) fn connection_lost(&self) -> bool {
         matches!(
             self,
-            Self::Driver(_)
+            Self::Disconnected(_)
+                | Self::Driver(_)
                 | Self::Server {
                     code: 1053 | 1927 | 2006 | 2013,
                     ..

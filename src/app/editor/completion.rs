@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use super::intelligence::{Lexeme, lex, name};
+use super::intelligence::{Lexeme, name};
 use super::sql::{Token, completion_range};
 use crate::app::browser::{Browser, Load, Table};
 use crate::app::library::Snippet;
-use crate::db::quote_identifier;
+use crate::storage::Engine;
 
 const KEYWORDS: &[&str] = &[
     "SELECT",
@@ -162,6 +162,7 @@ pub(crate) struct Context {
     position: Position,
     sources: Vec<Source>,
     leading: bool,
+    engine: Engine,
 }
 
 impl Context {
@@ -170,11 +171,20 @@ impl Context {
     }
 }
 
-pub(crate) fn context(text: &str, cursor: usize) -> Option<Context> {
+pub(crate) fn context(text: &str, cursor: usize, engine: Engine) -> Option<Context> {
     if text.len() > MAX_DRAFT_BYTES || !text.is_char_boundary(cursor) {
         return None;
     }
-    let range = completion_range(text, cursor);
+    let range = if engine == Engine::MySql {
+        completion_range(text, cursor)
+    } else {
+        let ranges = super::sql::dialect_ranges(text, engine);
+        let at = ranges.partition_point(|range| range.end < cursor);
+        ranges
+            .get(at)
+            .cloned()
+            .unwrap_or_else(|| ranges.last().map_or(0, |range| range.end)..text.len())
+    };
     if cursor < range.start || cursor > range.end {
         return None;
     }
@@ -182,7 +192,7 @@ pub(crate) fn context(text: &str, cursor: usize) -> Option<Context> {
     let sql = &text[range];
     let cursor = cursor - offset;
     let mut tokens = Vec::new();
-    for token in lex(sql, true, false) {
+    for token in super::intelligence::dialect_lex(sql, engine) {
         let opaque = matches!(
             token.kind,
             Token::String | Token::Comment | Token::ExecutableComment
@@ -323,6 +333,7 @@ pub(crate) fn context(text: &str, cursor: usize) -> Option<Context> {
         position,
         sources,
         leading: before == 0,
+        engine,
     })
 }
 
@@ -448,9 +459,11 @@ pub(crate) fn suggestions(
                 if context.qualifiers.is_empty() {
                     for name in catalog.schemas.keys() {
                         if context.position == Position::Schema {
-                            add(name, "schema", &|| quote_identifier(name));
+                            add(name, "schema", &|| context.engine.quote(name));
                         } else if context.position != Position::Expression || !prefix.is_empty() {
-                            add(name, "schema", &|| format!("{}.", quote_identifier(name)));
+                            add(name, "schema", &|| {
+                                format!("{}.", context.engine.quote(name))
+                            });
                         }
                     }
                 }
@@ -465,7 +478,7 @@ pub(crate) fn suggestions(
                                 } else {
                                     "table"
                                 },
-                                &|| quote_identifier(&object.name),
+                                &|| context.engine.quote(&object.name),
                             );
                         }
                     }
@@ -494,7 +507,7 @@ pub(crate) fn suggestions(
                 if let Some(columns) = metadata.columns.get(&table) {
                     for column in columns {
                         add(&column.name, &column.sql_type, &|| {
-                            quote_identifier(&column.name)
+                            context.engine.quote(&column.name)
                         });
                     }
                 } else if matches.load.is_none() {
@@ -556,10 +569,11 @@ fn resolve_table(context: &Context, schema: &str, metadata: &Browser) -> Option<
 pub(crate) fn column_hint(
     text: &str,
     cursor: usize,
+    engine: Engine,
     schema: &str,
     metadata: &Browser,
 ) -> Option<(String, String)> {
-    let context = context(text, cursor)?;
+    let context = context(text, cursor, engine)?;
     let column = name(&text[context.replace.clone()]);
     if column.is_empty() || context.position != Position::Expression {
         return None;
@@ -639,7 +653,7 @@ mod tests {
         ];
         for (sql, position, prefix, qualifiers) in cases {
             let (text, at) = marked(sql);
-            let result = context(&text, at).unwrap();
+            let result = context(&text, at, Engine::MySql).unwrap();
             assert_eq!(result.position, position, "{sql}");
             assert_eq!(result.prefix, prefix, "{sql}");
             assert_eq!(result.qualifiers, qualifiers, "{sql}");
@@ -652,7 +666,7 @@ mod tests {
             "SELECT \"se|l\"",
         ] {
             let (text, at) = marked(sql);
-            assert!(context(&text, at).is_none(), "{sql}");
+            assert!(context(&text, at, Engine::MySql).is_none(), "{sql}");
         }
     }
 
@@ -737,7 +751,12 @@ mod tests {
         ];
         for (sql, expected) in cases {
             let (text, at) = marked(sql);
-            let result = suggestions(&context(&text, at).unwrap(), "hr", Some(&metadata), &[]);
+            let result = suggestions(
+                &context(&text, at, Engine::MySql).unwrap(),
+                "hr",
+                Some(&metadata),
+                &[],
+            );
             assert_eq!(
                 result
                     .items
@@ -749,14 +768,14 @@ mod tests {
             );
         }
         let (text, at) = marked("SELECT e.last_|name FROM employees e");
-        let ctx = context(&text, at).unwrap();
+        let ctx = context(&text, at, Engine::MySql).unwrap();
         assert_eq!(&text[ctx.replace], "last_name");
         assert_eq!(
-            column_hint(&text, at, "hr", &metadata),
+            column_hint(&text, at, Engine::MySql, "hr", &metadata),
             Some(("employees.last_name".into(), "varchar(80)".into()))
         );
         let (text, at) = marked("SEL|");
-        let suggestions = suggestions(&context(&text, at).unwrap(), "", None, &[]);
+        let suggestions = suggestions(&context(&text, at, Engine::MySql).unwrap(), "", None, &[]);
         assert!(
             suggestions
                 .items
@@ -770,7 +789,12 @@ mod tests {
     fn uncached_alias_requests_its_table() {
         let (text, at) = marked("SELECT e.| FROM hr.employees AS e");
         let browser = Browser::default();
-        let found = suggestions(&context(&text, at).unwrap(), "", Some(&browser), &[]);
+        let found = suggestions(
+            &context(&text, at, Engine::MySql).unwrap(),
+            "",
+            Some(&browser),
+            &[],
+        );
         assert!(
             matches!(found.load, Some(Load::Columns(table)) if table.schema == "hr" && table.name == "employees")
         );

@@ -42,6 +42,20 @@ services:
       retries: 12
       start_period: 30s
 
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: dolphin
+      POSTGRES_USER: dolphin
+      POSTGRES_PASSWORD: dolphin
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
 volumes:
   mysql-data:
   mariadb-data:

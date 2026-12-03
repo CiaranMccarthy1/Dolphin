@@ -21,10 +21,12 @@ pub(super) fn bar(ui: &mut Ui, app: &App) {
                         &session.schema
                     });
                     if let Some(version) = &session.version {
-                        let label = if version.contains("MariaDB") {
-                            version.clone()
-                        } else {
+                        let label = if session.profile.engine == crate::storage::Engine::MySql
+                            && !version.contains("MariaDB")
+                        {
                             format!("MySQL {version}")
+                        } else {
+                            version.clone()
                         };
                         ui.separator();
                         ui.label(label);

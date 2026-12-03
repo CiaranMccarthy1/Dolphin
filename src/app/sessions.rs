@@ -9,7 +9,7 @@ use tokio::sync::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::db::{CancelOutcome, DbBackend, MySql, PageLimit, QueryEvent};
+use crate::db::{CancelOutcome, DbBackend, MySql, PageLimit, PostgreSql, QueryEvent, Sqlite};
 
 use super::browser::{self, Browser, Load, Metadata};
 use super::editor::{Run, intelligence};
@@ -89,6 +89,11 @@ impl Session {
 impl App {
     pub fn open(&mut self, profile: Profile, passphrase: Zeroizing<String>) {
         let id = profile.id;
+        let default_schema = if profile.engine == crate::storage::Engine::Sqlite {
+            "main".to_owned()
+        } else {
+            profile.schema.clone()
+        };
         self.selected = Some(id);
         if let Some(session) = self
             .sessions
@@ -98,7 +103,7 @@ impl App {
             if !matches!(session.status, SessionStatus::Lost(_)) {
                 return;
             }
-            session.schema.clone_from(&profile.schema);
+            session.schema = default_schema;
             session.version = None;
             session.profile = profile.clone();
             session.status = SessionStatus::Connecting;
@@ -107,7 +112,7 @@ impl App {
             self.sessions.push(Session {
                 profile: profile.clone(),
                 browser: Browser::default(),
-                schema: profile.schema.clone(),
+                schema: default_schema,
                 version: None,
                 review: None,
                 inspector: None,
@@ -160,7 +165,11 @@ impl App {
             session.output_tab = Some(tab_id);
             let request = SessionCommand::Execute {
                 text: tab.text.clone(),
-                schema: tab.schema.clone(),
+                schema: if session.profile.engine == crate::storage::Engine::Sqlite {
+                    session.schema.clone()
+                } else {
+                    tab.schema.clone()
+                },
                 safe_updates: !self.editor.skip_safe_updates,
                 run,
                 pages,
@@ -314,6 +323,24 @@ impl App {
 pub(super) async fn run(
     profile: Profile,
     password: Zeroizing<String>,
+    commands: UnboundedReceiver<SessionCommand>,
+    events: EventSender,
+    history: UnboundedSender<HistoryEntry>,
+) {
+    use crate::storage::Engine;
+
+    match profile.engine {
+        Engine::MySql => run_backend::<MySql>(profile, password, commands, events, history).await,
+        Engine::PostgreSql => {
+            run_backend::<PostgreSql>(profile, password, commands, events, history).await
+        }
+        Engine::Sqlite => run_backend::<Sqlite>(profile, password, commands, events, history).await,
+    }
+}
+
+async fn run_backend<B: DbBackend<ConnectionError = crate::db::ConnectError>>(
+    profile: Profile,
+    password: Zeroizing<String>,
     mut commands: UnboundedReceiver<SessionCommand>,
     events: EventSender,
     history: UnboundedSender<HistoryEntry>,
@@ -321,7 +348,7 @@ pub(super) async fn run(
     let id = profile.id;
     let connect = tokio::select! {
         connection = async {
-            let mut connection = MySql::connect(&profile, &password).await?;
+            let mut connection = B::connect(&profile, &password).await?;
             let version = connection.server_version().await?;
             Ok::<_, crate::db::ConnectError>((connection, version))
         } => connection,
@@ -348,8 +375,8 @@ pub(super) async fn run(
         tokio::select! {
             command = commands.recv() => match command {
                 Some(SessionCommand::Execute { text, run, schema, safe_updates, pages, mut cancel }) => {
-                    let (statements, source) = run.prepare(&text);
-                    let effects: Vec<_> = statements.iter().map(|sql| intelligence::effects(sql)).collect();
+                    let (statements, source) = run.prepare(&text, profile.engine);
+                    let effects: Vec<_> = statements.iter().map(|sql| intelligence::dialect_effects(sql, profile.engine)).collect();
                     if safe_updates && effects.iter().any(|effect| effect.unfiltered_write) {
                         let (decision, reply) = oneshot::channel();
                         let count = effects.iter().filter(|effect| effect.unfiltered_write).count();
@@ -496,7 +523,7 @@ struct Execution {
 
 async fn execute(
     id: Uuid,
-    connection: &mut MySql,
+    connection: &mut impl DbBackend<ConnectionError = crate::db::ConnectError>,
     events: &EventSender,
     script: Script<'_>,
     mut canceled: oneshot::Receiver<()>,
@@ -538,55 +565,62 @@ async fn execute(
                 status.0 = "Query canceled".into();
                 break;
             }
-            let kill = connection.cancel(sql);
-            let mut query = pin!(async {
-                let mut result = pin!(connection.execute_paged(sql, retained, &mut pages));
-                while let Some(event) = result.try_next().await? {
-                    match event {
-                        QueryEvent::Rows(ref rows) => retained += rows.len(),
-                        QueryEvent::AffectedRows(rows) => affected = affected.saturating_add(rows),
-                        QueryEvent::Elapsed(_) => continue,
-                        _ => {}
+            let outcome = {
+                let kill = connection.cancel(sql);
+                let mut query = pin!(async {
+                    let mut result = pin!(connection.execute_paged(sql, retained, &mut pages));
+                    while let Some(event) = result.try_next().await? {
+                        match event {
+                            QueryEvent::Rows(ref rows) => retained += rows.len(),
+                            QueryEvent::AffectedRows(rows) => {
+                                affected = affected.saturating_add(rows)
+                            }
+                            QueryEvent::Elapsed(_) => continue,
+                            _ => {}
+                        }
+                        events.session(id, SessionEvent::Query(event)).await;
                     }
-                    events.session(id, SessionEvent::Query(event)).await;
-                }
-                Ok::<_, crate::db::ConnectError>(())
-            });
-            status = tokio::select! {
-                biased;
-                result = &mut query => match result {
-                    Ok(()) => {
-                        if effects.ddl {
-                            events.session(id, SessionEvent::CatalogChanged).await;
+                    Ok::<_, crate::db::ConnectError>(())
+                });
+                tokio::select! {
+                    biased;
+                    result = &mut query => match result {
+                        Ok(()) => {
+                            if effects.ddl {
+                                events.session(id, SessionEvent::CatalogChanged).await;
+                            }
+                            if let Some(schema) = &effects.schema {
+                                events.session(id, SessionEvent::Schema(schema.clone())).await;
+                            }
+                            None
                         }
-                        if let Some(schema) = &effects.schema {
-                            events.session(id, SessionEvent::Schema(schema.clone())).await;
-                        }
-                        continue;
-                    }
-                    Err(error) => (error.to_string(), true, error.connection_lost()),
-                },
-                _ = &mut canceled => {
-                    canceled_query = true;
-                    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
-                        let outcome = kill.await?;
-                        if outcome == CancelOutcome::Disconnected {
-                            return Ok(outcome);
-                        }
-                        script.pages.send_modify(|page| page.drain = true);
-                        match query.await {
-                            Err(error) if error.connection_lost() => Err(error),
-                            _ => Ok(outcome),
-                        }
-                    }).await;
-                    match stopped {
-                        Ok(Ok(CancelOutcome::Interrupted)) => ("Query canceled".into(), false, false),
-                        Ok(Ok(CancelOutcome::Disconnected)) => ("Query canceled. The connection was closed.".into(), false, true),
-                        Ok(Err(error)) => (format!("Query canceled locally. Connection closed: {error}"), true, true),
-                        Err(_) => ("Query canceled locally. The server did not confirm cancellation, so the connection was closed.".into(), true, true),
+                        Err(error) => Some((error.to_string(), true, error.connection_lost())),
+                    },
+                    _ = &mut canceled => {
+                        canceled_query = true;
+                        let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+                            let outcome = kill.await?;
+                            if outcome == CancelOutcome::Disconnected {
+                                return Ok(outcome);
+                            }
+                            script.pages.send_modify(|page| page.drain = true);
+                            match query.await {
+                                Err(error) if error.connection_lost() => Err(error),
+                                _ => Ok(outcome),
+                            }
+                        }).await;
+                        Some(match stopped {
+                            Ok(Ok(CancelOutcome::Interrupted)) => ("Query canceled".into(), false, false),
+                            Ok(Ok(CancelOutcome::Disconnected)) => ("Query canceled. The connection was closed.".into(), false, true),
+                            Ok(Err(error)) => (format!("Query canceled locally. Connection closed: {error}"), true, true),
+                            Err(_) => ("Query canceled locally. The server did not confirm cancellation, so the connection was closed.".into(), true, true),
+                        })
                     }
                 }
             };
+            connection.finish_query();
+            let Some(outcome) = outcome else { continue };
+            status = outcome;
             if effects.ddl {
                 events.session(id, SessionEvent::CatalogChanged).await;
             }

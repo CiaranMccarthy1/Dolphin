@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Dolphin SQL
-GenericName=MySQL and MariaDB Client
-Comment=Browse, query, and edit MySQL and MariaDB databases
+GenericName=SQL Database Client
+Comment=Browse, query, and edit MySQL, MariaDB, PostgreSQL, and SQLite databases
 Exec=dolphin-sql
 Icon=dolphin-sql
 Terminal=false
 Categories=Development;Database;
-Keywords=SQL;MySQL;MariaDB;Database;
+Keywords=SQL;MySQL;MariaDB;PostgreSQL;SQLite;Database;
 StartupWMClass=io.github.CiaranMccarthy1.Dolphin

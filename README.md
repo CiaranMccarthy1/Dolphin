@@ -1,6 +1,6 @@
 # Dolphin
 
-Dolphin is a native Linux client for MySQL and MariaDB. Save connections,
+Dolphin is a native Linux client for MySQL, MariaDB, PostgreSQL, and SQLite. Save connections,
 browse schemas, write SQL across tabs, inspect or edit table data, and export
 query results.
 
@@ -37,11 +37,11 @@ make check
 
 ## Saved connections
 
-Use **New connection** to enter a name, server, port, user, and optional default schema. **Test connection** checks the current form and displays the latency or error. Use **Edit**, **Duplicate**, or **Delete** next to a saved connection to manage it.
+Use **New connection** to select a database engine. For MySQL and MariaDB, enter the host, port, user, and optional default schema. For PostgreSQL, also enter the database name. For SQLite, browse to an existing database file or enter its path. Existing profiles open as MySQL/MariaDB. **Test connection** checks the current form and displays the latency or error. Use **Edit**, **Duplicate**, or **Delete** next to a saved connection to manage it.
 
 Profiles live in `~/.config/dolphin/connections.toml` (or `$XDG_CONFIG_HOME/dolphin/connections.toml`). Passwords go to the desktop's Secret Service by default. When entering a password, you can explicitly select **Encrypted file** and choose a passphrase. Dolphin saves an age-encrypted file under `dolphin/passwords/` in your config directory. Enter its passphrase when testing a saved connection that uses this option. Leave the password field empty to retain an existing password, or select **Forget saved password** and save to clear it.
 
-The default SSL mode, `PREFERRED`, uses TLS when the server supports it. `REQUIRED` requires TLS, and `VERIFY_IDENTITY` also checks the server's certificate and hostname against the system trust store.
+The default SSL mode, `PREFERRED`, uses TLS when the server supports it. MySQL and MariaDB offer additional TLS modes including `REQUIRED` and `VERIFY_IDENTITY`. PostgreSQL verifies the certificate and hostname whenever it uses TLS. Select `VERIFY_IDENTITY` to require TLS or `DISABLED` for a local development server without TLS.
 
 ## Sessions
 
@@ -59,22 +59,24 @@ query time, and loaded or affected rows.
 
 ## Test databases
 
-With Docker and the Compose plugin, run `docker compose up --wait` (or `make db-up`). Both databases listen on loopback and use the local fixture credentials `dolphin` / `dolphin` and schema `dolphin`.
+With Docker and the Compose plugin, run `docker compose up --wait` (or `make db-up`). The servers listen on loopback and use the test credentials `dolphin` / `dolphin`.
 
 | Service | Host | Port |
 | --- | --- | --- |
 | MySQL 8.4 | `127.0.0.1` | `3307` |
 | MariaDB 11.4 | `127.0.0.1` | `3308` |
+| PostgreSQL 18 | `127.0.0.1` | `5433` |
 
-Both servers have seeded `departments`, `employees`, and `column_types` tables. The type fixture has a populated row and a row of NULL values, with additional `INET4`, `INET6`, and `UUID` columns on MariaDB.
+The MySQL and MariaDB `dolphin` schemas have seeded `departments`, `employees`, and `column_types` tables. The type fixture has a populated row and a row of NULL values, with additional `INET4`, `INET6`, and `UUID` columns on MariaDB.
 
 ```sh
 docker compose exec -T mysql mysql --default-character-set=utf8mb4 -udolphin -pdolphin dolphin -e 'SELECT * FROM employees;'
 docker compose exec -T mariadb mariadb --default-character-set=utf8mb4 -udolphin -pdolphin dolphin -e 'SELECT * FROM employees;'
 cargo test --locked --test mysql_connection -- --ignored
+cargo test --locked --test additional_backends -- --ignored
 ```
 
-`docker compose down` stops the servers and preserves their data. Seed scripts run on first initialization. Use `docker compose down -v` to delete both development volumes when you want a fresh seed.
+`docker compose down` stops the servers and preserves their data. Seed scripts run on first initialization. Use `docker compose down -v` to delete the development volumes when you want a fresh seed.
 
 ## Project docs
 
@@ -116,9 +118,7 @@ share its server session.
 | Ctrl+/ | Toggle line comments |
 | Shift+Click | Extend a result row selection |
 
-The editor understands MySQL-style quoting, comments, and `DELIMITER` directives.
-It uses the default MySQL backslash escape rules. A script stops on the first
-error or cancellation.
+The editor splits scripts using the connection’s SQL dialect. MySQL and MariaDB support `DELIMITER` and use the default backslash escape rules. PostgreSQL supports dollar-quoted bodies. SQLite supports trigger bodies with embedded semicolons. A script stops on the first error or cancellation.
 
 Drafts autosave to `$XDG_STATE_HOME/dolphin/editor.json`
 (`~/.local/state/dolphin/editor.json` by default), including unsaved SQL and
@@ -194,7 +194,7 @@ Zenity fallback. [Native dialog dependencies](https://docs.rs/rfd/0.18.0/rfd/#li
 
 - CSV and TSV include a header. `\N` represents NULL, and a leading backslash in a non-NULL value is doubled.
 - JSON uses a column-name array and a row array, so duplicate column aliases are preserved. Decimal values are strings to retain their precision. Binary values are hexadecimal strings.
-- SQL export generates MySQL and MariaDB INSERT statements for the table name entered in the menu. Create the target table first, use unique column aliases, and import with a UTF-8 client connection.
+- SQL export generates INSERT statements in the connection’s dialect for the table name entered in the menu. Create the target table first, use unique column aliases, and import with a UTF-8 client connection.
 
 The release build exported all 500,000 fixture rows to a 13,919,821-byte CSV on
 X11. Process RSS rose from 189.9 MiB with the result loaded to a sampled peak
@@ -239,10 +239,9 @@ them.
 Choose **Review & apply** to see prepared SQL and its parameters, then
 **Confirm apply** to commit the batch. One server error or a change to an
 original row rolls back the batch. Reload after a conflict before restaging.
-Apply uses its own transaction so an open transaction in the SQL editor stays
-under your control. Cancel is available until the commit begins.
+Apply uses its own transaction. MySQL, MariaDB, and PostgreSQL use a separate connection for staged edits. For SQLite, close any SQL editor transaction before applying staged edits. Cancel is available until the commit begins.
 
-Editing requires an InnoDB table and a primary key or unique index on columns.
+Editing requires a table with a primary key or unique index on columns. MySQL and MariaDB also require InnoDB.
 Updating or deleting a row requires a unique key with non-NULL values on that
 row. Generated columns and fields requiring spatial or vector expressions
 remain read-only. Server triggers and cascading foreign keys run normally.
@@ -289,7 +288,7 @@ Editor and inspector tabs show the profile color.
   preserves custom `DELIMITER` scripts as entered.
 - Offset pagination can shift when another client writes to the table.
   Keyless tables can also have unstable page order.
-- Inline edits require InnoDB. Trigger effects on nontransactional tables
-  follow the server's own commit and rollback behavior.
+- PostgreSQL `COPY` uses a separate protocol and is available through `psql`. SQLite resolves unqualified names in native lookup order. Qualify names when working with attached databases.
+- Trigger effects on MySQL or MariaDB nontransactional tables follow the server's own commit and rollback behavior.
 - Linux graphics drivers and desktop integration services come from the host.
   Use an encrypted-file password store if your desktop has no Secret Service.
