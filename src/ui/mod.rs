@@ -8,6 +8,8 @@ mod inspector;
 mod library;
 mod results;
 mod session;
+mod settings;
+mod status;
 
 use std::time::{Duration, Instant};
 
@@ -30,6 +32,7 @@ pub struct Dolphin {
     ddl_layout: editor::layout::Layout,
     edit_dialog: Option<edits::Dialog>,
     library_view: library::LibraryView,
+    settings: settings::SettingsView,
     welcome: bool,
 }
 
@@ -51,6 +54,7 @@ impl Dolphin {
             ddl_layout: editor::layout::Layout::default(),
             edit_dialog: None,
             library_view: library::LibraryView::default(),
+            settings: settings::SettingsView::default(),
             welcome: false,
         }
     }
@@ -91,43 +95,28 @@ impl eframe::App for Dolphin {
             self.dialog = None;
         }
 
-        egui::Panel::bottom("status_bar").show(ui, |ui| {
-            let connected = self
-                .app
-                .sessions
-                .iter()
-                .filter(|session| session.status == SessionStatus::Connected)
-                .count();
-            ui.horizontal(|ui| {
-                if connected == 0 {
-                    ui.label("Disconnected");
-                } else {
-                    ui.label(format!("{connected} connected"));
-                }
-                if self.app.export_pending {
-                    ui.separator();
-                    ui.spinner();
-                    ui.label("Export in progress");
-                }
-                if let Some(notice) = &self.app.export_notice {
-                    ui.separator();
-                    let color = if notice.error {
-                        ui.visuals().error_fg_color
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&notice.text).color(color)).truncate(),
-                    )
-                    .on_hover_text(&notice.text);
-                }
-            });
-        });
+        self.settings
+            .apply_style(ui.ctx(), self.app.editor.preferences);
+        if self.app.editor_loaded
+            && self.dialog.is_none()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Comma))
+        {
+            self.settings.open = !self.settings.open;
+        }
+        egui::Panel::bottom("status_bar").show(ui, |ui| status::bar(ui, &self.app));
         egui::Panel::left("connections")
             .default_size(240.0)
             .min_size(220.0)
             .show(ui, |ui| {
-                ui.heading("Connections");
+                ui.horizontal(|ui| {
+                    ui.heading("Connections");
+                    if ui
+                        .add_enabled(self.app.editor_loaded, egui::Button::new("Settings"))
+                        .clicked()
+                    {
+                        self.settings.open = true;
+                    }
+                });
                 if ui
                     .selectable_label(
                         self.welcome || self.app.editor.active.is_none(),
@@ -234,6 +223,7 @@ impl eframe::App for Dolphin {
             self.app.active_inspector = None;
         }
 
+        self.settings.show(ui.ctx(), &mut self.app);
         self.query_review(ui.ctx());
 
         let running = self
@@ -264,6 +254,17 @@ impl eframe::App for Dolphin {
             }
         }
     }
+}
+
+fn connection_tag(ui: &mut egui::Ui, profile: &Profile) {
+    let [red, green, blue] = profile.color;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+    ui.painter().circle_filled(
+        rect.center(),
+        3.5,
+        egui::Color32::from_rgb(red, green, blue),
+    );
+    response.on_hover_text(&profile.name);
 }
 
 #[derive(Default)]

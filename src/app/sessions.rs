@@ -33,7 +33,7 @@ pub(crate) enum SessionCommand {
 }
 
 pub(super) enum SessionEvent {
-    Connected,
+    Connected(String),
     Lost(String),
     Closed,
     Query(QueryEvent),
@@ -63,11 +63,13 @@ pub(crate) struct Session {
     pub profile: Profile,
     pub browser: Browser,
     pub schema: String,
+    pub version: Option<String>,
     pub review: Option<Review>,
     pub inspector: Option<Loading>,
     pub status: SessionStatus,
     pub output_tab: Option<Uuid>,
-    pub row_limit: usize,
+    pub row_limit: Option<usize>,
+    page_size: usize,
     pub started: Option<Instant>,
     pub paused: bool,
     pub output: QueryOutput,
@@ -97,6 +99,7 @@ impl App {
                 return;
             }
             session.schema.clone_from(&profile.schema);
+            session.version = None;
             session.profile = profile.clone();
             session.status = SessionStatus::Connecting;
             session.browser.reset();
@@ -105,11 +108,13 @@ impl App {
                 profile: profile.clone(),
                 browser: Browser::default(),
                 schema: profile.schema.clone(),
+                version: None,
                 review: None,
                 inspector: None,
                 status: SessionStatus::Connecting,
                 output_tab: None,
-                row_limit: 10_000,
+                row_limit: None,
+                page_size: self.editor.preferences.row_limit,
                 started: None,
                 paused: false,
                 pages: None,
@@ -144,8 +149,11 @@ impl App {
                 ..QueryOutput::default()
             };
             session.paused = false;
+            session.page_size = session
+                .row_limit
+                .unwrap_or(self.editor.preferences.row_limit);
             let (pages, _) = watch::channel(PageLimit {
-                rows: session.row_limit,
+                rows: session.page_size,
                 drain: false,
             });
             session.pages = Some(pages.clone());
@@ -172,7 +180,7 @@ impl App {
                 if drain {
                     page.drain = true;
                 } else {
-                    page.rows = (page.rows + session.row_limit).min(MAX_ROWS);
+                    page.rows = (page.rows + session.page_size).min(MAX_ROWS);
                 }
             });
             session.paused = false;
@@ -245,8 +253,9 @@ impl App {
             return;
         };
         match event {
-            SessionEvent::Connected if session.status != SessionStatus::Closing => {
-                session.status = SessionStatus::Connected
+            SessionEvent::Connected(version) if session.status != SessionStatus::Closing => {
+                session.version = Some(version);
+                session.status = SessionStatus::Connected;
             }
             SessionEvent::Lost(error) if session.status != SessionStatus::Closing => {
                 if let Some(loading) = session.inspector.take()
@@ -311,14 +320,18 @@ pub(super) async fn run(
 ) {
     let id = profile.id;
     let connect = tokio::select! {
-        connection = MySql::connect(&profile, &password) => connection,
+        connection = async {
+            let mut connection = MySql::connect(&profile, &password).await?;
+            let version = connection.server_version().await?;
+            Ok::<_, crate::db::ConnectError>((connection, version))
+        } => connection,
         _ = commands.recv() => {
             events.session(id, SessionEvent::Closed).await;
             return;
         }
     };
     drop(password);
-    let mut connection = match connect {
+    let (mut connection, version) = match connect {
         Ok(connection) => connection,
         Err(error) => {
             events
@@ -327,7 +340,7 @@ pub(super) async fn run(
             return;
         }
     };
-    events.session(id, SessionEvent::Connected).await;
+    events.session(id, SessionEvent::Connected(version)).await;
 
     let mut keepalive = tokio::time::interval(Duration::from_secs(5));
     keepalive.reset();

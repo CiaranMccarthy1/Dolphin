@@ -22,7 +22,9 @@ use uuid::Uuid;
 use crate::db::{DbBackend, MySql};
 use crate::storage::{Storage, Workspace};
 
-pub(crate) use crate::storage::{PasswordInput, PasswordStore, Profile, SslMode};
+pub(crate) use crate::storage::{
+    EditorFont, FONT_SIZES, PasswordInput, PasswordStore, Preferences, Profile, SslMode, Theme,
+};
 pub(crate) use sessions::{Session, SessionStatus};
 use sessions::{SessionCommand, SessionEvent};
 

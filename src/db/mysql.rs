@@ -103,6 +103,15 @@ impl DbBackend for MySql {
         with_timeout(self.timeout_seconds, self.conn.ping()).await
     }
 
+    async fn server_version(&mut self) -> Result<String, ConnectError> {
+        with_timeout(
+            self.timeout_seconds,
+            self.conn.query_first("SELECT VERSION()"),
+        )
+        .await?
+        .ok_or_else(|| anyhow!("The server did not return a version").into())
+    }
+
     async fn use_schema(&mut self, schema: &str) -> Result<(), ConnectError> {
         let quoted = quote_identifier(schema);
         with_timeout(

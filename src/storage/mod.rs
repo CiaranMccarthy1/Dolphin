@@ -2,6 +2,7 @@
 
 mod editor;
 mod library;
+mod preferences;
 mod profile;
 mod secrets;
 
@@ -19,6 +20,7 @@ use zeroize::Zeroizing;
 
 pub(crate) use editor::{Draft, Workspace};
 pub(crate) use library::{HistoryEntry, HistorySnapshot, MAX_HISTORY, Outcome, Snippet};
+pub(crate) use preferences::{EditorFont, FONT_SIZES, MAX_ROWS, Preferences, Theme};
 pub(crate) use profile::{Credential, PasswordInput, PasswordStore};
 pub use profile::{Profile, SslMode};
 

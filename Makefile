@@ -14,3 +14,7 @@ db-up:
 
 db-down:
 	docker compose down
+
+.PHONY: package
+package:
+	docker build --target artifacts --output type=local,dest=target/dist -f packaging/Dockerfile .

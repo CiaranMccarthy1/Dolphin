@@ -3,6 +3,8 @@ name = "dolphin"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+description = "Native MySQL and MariaDB desktop client"
+repository = "https://github.com/CiaranMccarthy1/Dolphin"
 
 [dependencies]
 age = { version = "0.13", default-features = false }
@@ -32,3 +34,17 @@ url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
 zeroize = "1"
+
+[package.metadata.deb]
+name = "dolphin-sql"
+maintainer = "Dolphin contributors <noreply@github.com>"
+section = "devel"
+priority = "optional"
+depends = "$auto, ca-certificates, libegl1, libgl1, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2"
+recommends = "gnome-keyring, xdg-desktop-portal | zenity"
+assets = [
+    ["target/release/dolphin", "usr/bin/dolphin-sql", "755"],
+    ["packaging/io.github.CiaranMccarthy1.Dolphin.desktop", "usr/share/applications/", "644"],
+    ["packaging/dolphin-sql.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["LICENSE", "usr/share/doc/dolphin-sql/LICENSE", "644"],
+]

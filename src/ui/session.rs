@@ -43,6 +43,7 @@ pub(super) fn panel(
     tab: uuid::Uuid,
     saved: bool,
     export_pending: bool,
+    default_limit: usize,
 ) -> (Option<Action>, GridFrame) {
     let mut action = None;
     ui.horizontal(|ui| {
@@ -84,10 +85,26 @@ pub(super) fn panel(
 
     ui.horizontal_wrapped(|ui| {
         ui.label("Row limit");
-        ui.add_enabled(
-            session.started.is_none(),
-            egui::DragValue::new(&mut session.row_limit).range(1..=MAX_ROWS),
-        );
+        let mut limit = session.row_limit.unwrap_or(default_limit);
+        if ui
+            .add_enabled(
+                session.started.is_none(),
+                egui::DragValue::new(&mut limit).range(1..=MAX_ROWS),
+            )
+            .changed()
+        {
+            session.row_limit = Some(limit);
+        }
+        if session.row_limit.is_some()
+            && ui
+                .add_enabled(
+                    session.started.is_none(),
+                    egui::Button::new("Use default cap"),
+                )
+                .clicked()
+        {
+            session.row_limit = None;
+        }
         if let Some(started) = session.started {
             let status = if session.review.is_some() {
                 "Awaiting confirmation"
@@ -140,6 +157,9 @@ pub(super) fn panel(
         let (grid_action, frame) = results::panel(ui, session, export_pending);
         (action.or(grid_action), frame)
     } else {
+        if session.idle() {
+            ui.weak("Run a SQL statement to see its results.");
+        }
         (action, GridFrame::default())
     }
 }

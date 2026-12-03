@@ -252,8 +252,14 @@ impl Dolphin {
         changed |= edited;
         if let Some(session) = session {
             ui.separator();
-            let (request, frame) =
-                session::panel(ui, session, id, name.is_some(), self.app.export_pending);
+            let (request, frame) = session::panel(
+                ui,
+                session,
+                id,
+                name.is_some(),
+                self.app.export_pending,
+                self.app.editor.preferences.row_limit,
+            );
             self.grid_frame = frame;
             action = request.map(|action| (session.profile.id, action));
         }
@@ -342,6 +348,13 @@ impl EditorView {
                             } else {
                                 tab.title.clone()
                             };
+                            if let Some(profile) = app
+                                .profiles
+                                .iter()
+                                .find(|profile| Some(profile.id) == tab.profile)
+                            {
+                                super::connection_tag(ui, profile);
+                            }
                             let response =
                                 ui.selectable_label(app.editor.active == Some(tab.id), title);
                             if response.clicked() {
@@ -521,6 +534,8 @@ impl EditorView {
                         let mut layout = |ui: &Ui, buffer: &dyn egui::TextBuffer, _: f32| {
                             self.layout.shape(ui, buffer.as_str())
                         };
+                        let font = egui::TextStyle::Monospace.resolve(ui.style());
+                        let gutter = (font.size * 3.75).round() as i8;
                         let mut output = TextEdit::multiline(&mut SqlBuffer(&mut draft.text))
                             .id(id)
                             .code_editor()
@@ -531,7 +546,7 @@ impl EditorView {
                                 escape: true,
                             })
                             .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                                left: 49,
+                                left: gutter,
                                 right: 6,
                                 top: 4,
                                 bottom: 4,
@@ -616,7 +631,7 @@ fn paint_guides(ui: &Ui, output: &egui::text_edit::TextEditOutput, text: &str, c
     let painter = ui.painter();
     painter.rect_filled(
         egui::Rect::from_min_max(
-            egui::pos2(output.galley_pos.x - 42.0, caret.top()),
+            egui::pos2(output.galley_pos.x - font.size * 3.2, caret.top()),
             egui::pos2(clip.right(), caret.bottom()),
         ),
         0.0,

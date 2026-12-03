@@ -16,9 +16,11 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let handle = runtime.handle().clone();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/dolphin-sql.png"))?;
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_app_id("dolphin")
+            .with_app_id("io.github.CiaranMccarthy1.Dolphin")
+            .with_icon(icon)
             .with_inner_size([960.0, 640.0]),
         ..Default::default()
     };

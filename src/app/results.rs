@@ -10,7 +10,7 @@ use crate::db::{Column, QueryEvent};
 
 use super::{App, Command, Notice};
 
-pub(crate) const MAX_ROWS: usize = 1_000_000;
+pub(crate) use crate::storage::MAX_ROWS;
 const CLIPBOARD_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]

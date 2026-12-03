@@ -32,6 +32,10 @@ pub trait DbBackend: Sized + Send {
 
     fn ping(&mut self) -> impl Future<Output = Result<(), Self::ConnectionError>> + Send;
 
+    fn server_version(
+        &mut self,
+    ) -> impl Future<Output = Result<String, Self::ConnectionError>> + Send;
+
     fn test_connection(
         profile: &Profile,
         password: &str,

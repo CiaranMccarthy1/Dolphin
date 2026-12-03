@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Storage, write_atomic};
+use super::{Preferences, Storage, write_atomic};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Draft {
@@ -23,12 +23,19 @@ pub(crate) struct Workspace {
     pub active: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_safe_updates: bool,
+    #[serde(default)]
+    pub preferences: Preferences,
 }
 
 impl Storage {
     pub(crate) fn load_editor(&self) -> Result<Workspace> {
         match File::open(self.editor_directory.join("editor.json")) {
-            Ok(file) => serde_json::from_reader(file).context("Could not decode editor.json"),
+            Ok(file) => {
+                let mut workspace: Workspace =
+                    serde_json::from_reader(file).context("Could not decode editor.json")?;
+                workspace.preferences.normalize();
+                Ok(workspace)
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Workspace::default()),
             Err(error) => Err(error).context("Could not open editor.json"),
         }
@@ -58,6 +65,7 @@ mod tests {
         let restored: Workspace =
             serde_json::from_str(r#"{"tabs":[],"closed":[],"active":null}"#).unwrap();
         assert!(!restored.skip_safe_updates);
+        assert!(restored.preferences == Preferences::default());
     }
 
     #[test]
@@ -80,6 +88,12 @@ mod tests {
             }],
             active: Some(id),
             skip_safe_updates: true,
+            preferences: Preferences {
+                theme: crate::storage::Theme::Light,
+                font: crate::storage::EditorFont::Proportional,
+                font_size: 19,
+                row_limit: 500,
+            },
         };
         storage.save_editor(&workspace).unwrap();
         drop(storage);
@@ -87,6 +101,7 @@ mod tests {
         let restored = reopened.load_editor().unwrap();
         assert_eq!(restored.active, Some(id));
         assert!(restored.skip_safe_updates);
+        assert!(restored.preferences == workspace.preferences);
         assert_eq!(restored.tabs[0].text, workspace.tabs[0].text);
         assert_eq!(restored.closed[0].profile, workspace.closed[0].profile);
         assert_eq!(

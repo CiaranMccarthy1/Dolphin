@@ -30,6 +30,17 @@ async fn mysql_fixture_authenticates_and_reports_error_codes() {
     );
 }
 
+#[tokio::test]
+#[ignore = "requires both Docker Compose database fixtures"]
+async fn reports_each_servers_version() {
+    for (port, expected) in [(3307, "8.4."), (3308, "11.4.")] {
+        let mut connection = MySql::connect(&profile(port), "dolphin").await.unwrap();
+        let version = connection.server_version().await.unwrap();
+        assert!(version.starts_with(expected), "{version}");
+        assert_eq!(version.contains("MariaDB"), port == 3308);
+    }
+}
+
 async fn query(
     connection: &mut MySql,
     sql: &str,

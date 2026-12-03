@@ -44,12 +44,15 @@ impl Dolphin {
                     for tab in &self.app.inspectors {
                         ui.separator();
                         let name = format!("{}.{}", tab.table.schema, tab.table.name);
-                        let connection = self
+                        let profile = self
                             .app
                             .profiles
                             .iter()
-                            .find(|p| p.id == tab.profile)
-                            .map_or("", |p| p.name.as_str());
+                            .find(|profile| profile.id == tab.profile);
+                        if let Some(profile) = profile {
+                            super::connection_tag(ui, profile);
+                        }
+                        let connection = profile.map_or("", |profile| profile.name.as_str());
                         if ui
                             .selectable_label(self.app.active_inspector == Some(tab.id), &name)
                             .on_hover_text(format!("{connection}\n{name}"))

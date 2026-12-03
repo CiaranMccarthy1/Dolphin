@@ -196,7 +196,12 @@ fn fields(ui: &mut egui::Ui, profile: &mut Profile, input: &mut PasswordInput) {
             ui.end_row();
 
             ui.label("Color tag");
-            ui.color_edit_button_srgb(&mut profile.color);
+            ui.horizontal(|ui| {
+                ui.color_edit_button_srgb(&mut profile.color);
+                if ui.small_button("Production red").clicked() {
+                    profile.color = [222, 69, 72];
+                }
+            });
             ui.end_row();
 
             let saved = profile.credential.map(|credential| credential.store);

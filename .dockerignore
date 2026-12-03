@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!README.md
+!src/
+!src/**
+!packaging/
+!packaging/**

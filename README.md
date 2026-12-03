@@ -1,6 +1,27 @@
 # Dolphin
 
-Dolphin is a native Linux GUI client for MySQL and MariaDB, built in Rust with eframe and egui. Its welcome screen lets you manage and test saved connections.
+Dolphin is a native Linux client for MySQL and MariaDB. Save connections,
+browse schemas, write SQL across tabs, inspect or edit table data, and export
+query results.
+
+![SQL editor, connection colors, and results](docs/images/editor.png)
+
+## Install
+
+Dolphin SQL is packaged for x86-64 Linux. The packages use a Debian 12 build
+baseline and expect a desktop with OpenGL drivers, X11 or Wayland, and a
+Secret Service provider for system keyring storage.
+
+- On Debian or Ubuntu, install the downloaded package with
+  `sudo apt install ./dolphin-sql_0.1.0_amd64.deb`. Launch **Dolphin SQL** from
+  your app menu or run `dolphin-sql`.
+- For the AppImage, run `chmod +x Dolphin-SQL-0.1.0-x86_64.AppImage`, then
+  `./Dolphin-SQL-0.1.0-x86_64.AppImage`. Use `--appimage-extract-and-run`
+  on desktops without FUSE.
+
+[GitHub releases](https://github.com/CiaranMccarthy1/Dolphin/releases) receive
+packages for version tags. To build both packages locally, run `make package`
+with Docker and BuildKit. The artifacts and checksums are in `target/dist/`.
 
 ## Run and test
 
@@ -30,7 +51,10 @@ execution. Dolphin closes the connection if it cannot confirm server-side
 cancellation. Idle sessions are pinged every five seconds. **Reconnect** starts
 a fresh session without rerunning SQL.
 
-The row limit starts at 10,000 and is editable above the results.
+The default row cap is 10,000. Set an app-wide cap in **Settings**, or override
+it above a connection's results. **Use default cap** clears that override.
+The bottom bar shows the active connection, schema, server version, elapsed
+query time, and loaded or affected rows.
 `RUST_LOG=dolphin::frames=debug cargo run --locked` logs frame timing while queries run.
 
 ## Test databases
@@ -52,14 +76,11 @@ cargo test --locked --test mysql_connection -- --ignored
 
 `docker compose down` stops the servers and preserves their data. Seed scripts run on first initialization. Use `docker compose down -v` to delete both development volumes when you want a fresh seed.
 
-## Source layout
+## Project docs
 
-| Module | Responsibility |
-| --- | --- |
-| `ui` | egui views |
-| `app` | Application state and command/event types |
-| `db` | Database backend trait |
-| `storage` | Persistence boundary |
+- [Architecture and adding a database backend](docs/ARCHITECTURE.md)
+- [Manual Linux smoke checklist](docs/SMOKE_TEST.md)
+- [Post-MVP roadmap](ROADMAP.md)
 
 ## Browse a schema
 
@@ -81,9 +102,19 @@ recover a closed draft. Each draft remembers its connection and default schema.
 A blank schema uses the connection's current schema. Tabs on the same connection
 share its server session.
 
-- **Ctrl+Enter** runs the statement at the caret.
-- **Ctrl+Shift+Enter** or **F5** runs the selection, or the whole script with no selection.
-- **Ctrl+F** finds literal text, **Ctrl+H** opens replace, and **Ctrl+/** toggles line comments.
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+, | Open Settings |
+| Ctrl+Enter | Run the statement at the caret |
+| Ctrl+Shift+Enter or F5 | Run the selection or script |
+| Ctrl+Space | Open SQL completion |
+| ↑ / ↓ | Choose a completion |
+| Tab or Enter | Insert the selected completion |
+| Esc | Close completion |
+| Ctrl+F | Find in the editor |
+| Ctrl+H | Find and replace |
+| Ctrl+/ | Toggle line comments |
+| Shift+Click | Extend a result row selection |
 
 The editor understands MySQL-style quoting, comments, and `DELIMITER` directives.
 It uses the default MySQL backslash escape rules. A script stops on the first
@@ -112,6 +143,13 @@ more rows clears the sort for the growing result set.
 Fresh Docker fixtures seed `big_table` with 500,000 rows. To add it to an existing
 development fixture, import [docker/big-table.sql](docker/big-table.sql) into its
 `dolphin` schema.
+
+### Release startup and idle memory
+
+In a clean Debian 12 X11 smoke environment, the Debian package opened its
+first visible window in 507 ms and used 119.4 MiB of connected idle RSS. The
+AppImage, launched in extraction mode, measured 509 ms and 119.1 MiB.
+[Smoke test details](docs/SMOKE_TEST.md)
 
 ### Scroll benchmark
 
@@ -187,6 +225,8 @@ a partitioned table, and identifiers with embedded backticks. To add them to
 an existing development fixture, import [docker/inspector.sql](docker/inspector.sql)
 into its `dolphin` schema.
 
+![Table inspector with the server definition and linked metadata](docs/images/inspector.png)
+
 ### Editing data
 
 Double-click a cell or choose **Edit cell** from its context menu. Choose
@@ -231,3 +271,25 @@ significant tokens as entered.
 restarts. When a selection or script contains an unfiltered UPDATE or DELETE,
 Dolphin asks before running any statement in that batch. The setting is in
 **SQL tools**.
+
+
+## Settings and connection colors
+
+**Settings** contains the theme, editor font and size, default row cap,
+history retention, safe-updates confirmation, and a keyboard reference.
+The **System** theme follows the desktop theme reported to Dolphin.
+In a connection profile, choose a **Color tag** or use **Production red**.
+Editor and inspector tabs show the profile color.
+
+![Dolphin Settings](docs/images/settings.png)
+
+## Known issues
+
+- Completion covers named sources in drafts up to 128 KiB. Formatting
+  preserves custom `DELIMITER` scripts as entered.
+- Offset pagination can shift when another client writes to the table.
+  Keyless tables can also have unstable page order.
+- Inline edits require InnoDB. Trigger effects on nontransactional tables
+  follow the server's own commit and rollback behavior.
+- Linux graphics drivers and desktop integration services come from the host.
+  Use an encrypted-file password store if your desktop has no Secret Service.
