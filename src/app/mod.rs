@@ -399,6 +399,7 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
     };
     let (history_tx, mut history_rx) = mpsc::unbounded_channel();
     let mut sessions = HashMap::<Uuid, UnboundedSender<SessionCommand>>::new();
+    let mut session_tasks = tokio::task::JoinSet::new();
 
     loop {
         let command = tokio::select! {
@@ -410,6 +411,7 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
                 }
                 continue;
             }
+            Some(_) = session_tasks.join_next(), if !session_tasks.is_empty() => continue,
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 command
@@ -540,7 +542,7 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
                     Ok(password) => {
                         let (requests, queue) = mpsc::unbounded_channel();
                         sessions.insert(id, requests);
-                        tokio::spawn(sessions::run(
+                        session_tasks.spawn(sessions::run(
                             profile,
                             password,
                             queue,
@@ -590,4 +592,5 @@ async fn worker(mut commands: UnboundedReceiver<Command>, events: EventSender) {
         };
         events.send(event).await;
     }
+    session_tasks.shutdown().await;
 }

@@ -5,7 +5,7 @@ use zeroize::Zeroizing;
 
 use crate::app::{Activity, App, Command, Notice, PasswordInput, PasswordStore, Profile, SslMode};
 
-use crate::storage::Engine;
+use crate::storage::{Engine, SshTunnel};
 
 pub(super) enum Dialog {
     Edit {
@@ -51,7 +51,11 @@ impl Dialog {
                 } => {
                     ui.heading(*title);
                     ui.add_space(8.0);
-                    ui.add_enabled_ui(!busy, |ui| fields(ui, profile, input));
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 150.0).max(80.0))
+                        .show(ui, |ui| {
+                            ui.add_enabled_ui(!busy, |ui| fields(ui, profile, input));
+                        });
                     status(ui, app);
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal(|ui| {
@@ -193,6 +197,9 @@ fn fields(ui: &mut egui::Ui, profile: &mut Profile, input: &mut PasswordInput) {
                 profile.database.clear();
                 profile.schema.clear();
                 profile.ssl_mode = SslMode::Preferred;
+                if profile.engine == Engine::Sqlite {
+                    profile.ssh = None;
+                }
             }
 
             if profile.engine == Engine::Sqlite {
@@ -243,6 +250,44 @@ fn fields(ui: &mut egui::Ui, profile: &mut Profile, input: &mut PasswordInput) {
                         }
                     });
                 ui.end_row();
+                ui.label("SSH tunnel");
+                let mut enabled = profile.ssh.is_some();
+                if ui
+                    .checkbox(&mut enabled, "Connect through a jump host")
+                    .changed()
+                {
+                    profile.ssh = enabled.then(SshTunnel::default);
+                }
+                ui.end_row();
+
+                if let Some(ssh) = &mut profile.ssh {
+                    ui.label("SSH host");
+                    ui.text_edit_singleline(&mut ssh.host);
+                    ui.end_row();
+
+                    ui.label("SSH port");
+                    ui.add(egui::DragValue::new(&mut ssh.port).range(1..=u16::MAX));
+                    ui.end_row();
+
+                    ui.label("SSH user");
+                    ui.text_edit_singleline(&mut ssh.user);
+                    ui.end_row();
+
+                    ui.label("SSH identity file");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ssh.identity_file)
+                                .hint_text("Agent or default keys"),
+                        );
+                        if ui.button("Browse…").clicked()
+                            && let Some(path) = rfd::FileDialog::new().pick_file()
+                            && let Some(path) = path.to_str()
+                        {
+                            ssh.identity_file = path.to_owned();
+                        }
+                    });
+                    ui.end_row();
+                }
             }
 
             ui.label("Timeout (seconds)");

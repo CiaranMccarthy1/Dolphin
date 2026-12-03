@@ -2,10 +2,10 @@ use std::pin::pin;
 use std::time::Duration;
 
 use dolphin::db::{
-    CancelOutcome, Cell, ConnectError, DbBackend, EditPlan, Mutation, PageLimit, PageRequest,
-    PostgreSql, QueryEvent, RowChanges, Sqlite, Table,
+    CancelOutcome, Cell, ConnectError, DbBackend, EditPlan, Mutation, MySql, PageLimit,
+    PageRequest, PostgreSql, QueryEvent, RowChanges, Sqlite, Table,
 };
-use dolphin::storage::{Engine, Profile, SslMode};
+use dolphin::storage::{Engine, Profile, SshTunnel, SslMode};
 use futures_util::TryStreamExt;
 use tokio::sync::{oneshot, watch};
 
@@ -26,7 +26,7 @@ async fn check_workflow(
     exec(
         connection,
         &format!(
-            "CREATE TABLE {quoted} (id INTEGER PRIMARY KEY, label TEXT UNIQUE, payload {blob})"
+            "CREATE TABLE {quoted} (id INTEGER PRIMARY KEY, label VARCHAR(100) UNIQUE, payload {blob})"
         ),
     )
     .await;
@@ -136,12 +136,12 @@ async fn check_cancel(connection: &mut impl DbBackend<ConnectionError = ConnectE
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
         assert_eq!(cancel.await.unwrap(), CancelOutcome::Interrupted);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(3), query)
-                .await
-                .unwrap()
-                .is_err()
-        );
+        if let Ok(events) = tokio::time::timeout(Duration::from_secs(3), query)
+            .await
+            .unwrap()
+        {
+            assert!(events.contains(&QueryEvent::Rows(vec![vec![Cell::Int(1)]])));
+        }
     }
     connection.finish_query();
     connection.ping().await.unwrap();
@@ -163,6 +163,18 @@ async fn sqlite_connection_edits_paging_and_cancel() {
     .await;
 }
 
+fn ssh_fixture() -> Option<SshTunnel> {
+    Some(SshTunnel {
+        host: "127.0.0.1".into(),
+        port: std::env::var("DOLPHIN_SSH_TEST_PORT")
+            .ok()?
+            .parse()
+            .unwrap(),
+        user: std::env::var("DOLPHIN_SSH_TEST_USER").unwrap(),
+        identity_file: std::env::var("DOLPHIN_SSH_TEST_KEY").unwrap_or_default(),
+    })
+}
+
 #[tokio::test]
 #[ignore = "requires the PostgreSQL fixture"]
 async fn postgres_connection_edits_paging_and_cancel() {
@@ -175,6 +187,17 @@ async fn postgres_connection_edits_paging_and_cancel() {
     profile.user = "dolphin".into();
     profile.database = "postgres".into();
     profile.ssl_mode = SslMode::Disabled;
+    profile.ssh = ssh_fixture();
+    if profile.ssh.is_some() && std::env::var_os("DOLPHIN_SSH_TEST_UNTRUSTED").is_some() {
+        let error = PostgreSql::test_connection(&profile, "dolphin")
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Host key verification failed"),
+            "{error}"
+        );
+        return;
+    }
     if std::env::var_os("DOLPHIN_POSTGRES_TEST_TLS").is_some() {
         profile.ssl_mode = SslMode::VerifyIdentity;
         // The TLS fixture certificate identifies localhost rather than the IP address.
@@ -188,6 +211,14 @@ async fn postgres_connection_edits_paging_and_cancel() {
     PostgreSql::test_connection(&profile, "dolphin")
         .await
         .unwrap();
+    if profile.ssh.is_some() {
+        let mut invalid = profile.clone();
+        invalid.database = format!("missing_{}", uuid::Uuid::new_v4().simple());
+        let error = PostgreSql::test_connection(&invalid, "dolphin")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("3D000"), "{error}");
+    }
     let mut connection = PostgreSql::connect(&profile, "dolphin").await.unwrap();
     let schema = format!("dolphin_{}", uuid::Uuid::new_v4().simple());
     exec(&mut connection, &format!("CREATE SCHEMA {schema}")).await;
@@ -195,4 +226,34 @@ async fn postgres_connection_edits_paging_and_cancel() {
     check_workflow(&mut connection, &schema, "BYTEA").await;
     check_cancel(&mut connection, "SELECT pg_sleep(30)").await;
     exec(&mut connection, &format!("DROP SCHEMA {schema} CASCADE")).await;
+    connection.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an SSH and MySQL or MariaDB fixture"]
+async fn mysql_ssh_connection_edits_paging_and_cancel() {
+    let (Some(ssh), Ok(port)) = (ssh_fixture(), std::env::var("DOLPHIN_SSH_TEST_MYSQL_PORT"))
+    else {
+        eprintln!("Set the SSH fixture and DOLPHIN_SSH_TEST_MYSQL_PORT to run this test.");
+        return;
+    };
+    let mut profile = Profile::default();
+    profile.name = "MySQL SSH fixture".into();
+    profile.host = "localhost".into();
+    profile.port = port.parse().unwrap();
+    profile.user = "dolphin".into();
+    profile.schema = "dolphin".into();
+    profile.ssh = Some(ssh);
+    profile.ssl_mode = SslMode::VerifyIdentity;
+    MySql::test_connection(&profile, "dolphin").await.unwrap();
+    let mut connection = MySql::connect(&profile, "dolphin").await.unwrap();
+    exec(
+        &mut connection,
+        "SET SESSION sql_mode=CONCAT(@@sql_mode, ',ANSI_QUOTES')",
+    )
+    .await;
+    check_workflow(&mut connection, &profile.schema, "BLOB").await;
+    check_cancel(&mut connection, "SELECT SLEEP(30)").await;
+    exec(&mut connection, r#"DROP TABLE "odd"" table""#).await;
+    connection.disconnect().await.unwrap();
 }

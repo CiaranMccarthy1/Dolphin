@@ -21,8 +21,9 @@ use zeroize::Zeroizing;
 pub(crate) use editor::{Draft, Workspace};
 pub(crate) use library::{HistoryEntry, HistorySnapshot, MAX_HISTORY, Outcome, Snippet};
 pub(crate) use preferences::{EditorFont, FONT_SIZES, MAX_ROWS, Preferences, Theme};
+pub(crate) use profile::ssh_host;
 pub(crate) use profile::{Credential, PasswordInput, PasswordStore};
-pub use profile::{Engine, Profile, SslMode};
+pub use profile::{Engine, Profile, SshTunnel, SslMode};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Connections {
@@ -236,6 +237,27 @@ mod tests {
             toml::from_str::<Connections>(&legacy).unwrap().profiles,
             [profile]
         );
+    }
+
+    #[test]
+    fn ssh_settings_round_trip_and_validate_hosts() {
+        let mut profile = Profile {
+            name: "Private database".into(),
+            user: "dolphin".into(),
+            host: "::1".into(),
+            ssh: Some(SshTunnel {
+                host: "jump.example.test".into(),
+                user: "ops".into(),
+                identity_file: "/tmp/example key".into(),
+                ..SshTunnel::default()
+            }),
+            ..Profile::default()
+        };
+        profile.validate().unwrap();
+        let text = toml::to_string(&profile).unwrap();
+        assert_eq!(toml::from_str::<Profile>(&text).unwrap(), profile);
+        profile.host = "private.example:3306".into();
+        assert!(profile.validate().is_err());
     }
 
     #[test]

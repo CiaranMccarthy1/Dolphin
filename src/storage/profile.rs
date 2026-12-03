@@ -44,6 +44,8 @@ pub struct Profile {
     pub user: String,
     pub schema: String,
     pub ssl_mode: SslMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshTunnel>,
     pub timeout_seconds: u32,
     pub color: [u8; 3],
     pub(crate) credential: Option<Credential>,
@@ -61,6 +63,7 @@ impl Default for Profile {
             user: String::new(),
             schema: String::new(),
             ssl_mode: SslMode::Preferred,
+            ssh: None,
             timeout_seconds: 5,
             color: [103, 158, 207],
             credential: None,
@@ -90,6 +93,10 @@ impl Profile {
             );
         }
         if self.engine == Engine::Sqlite {
+            ensure!(
+                self.ssh.is_none(),
+                "SQLite profiles use a local database file."
+            );
             return Ok(());
         }
         if self.engine == Engine::PostgreSql {
@@ -106,8 +113,64 @@ impl Profile {
             "User and default schema cannot contain NUL characters."
         );
         ensure!(self.port > 0, "Enter a port between 1 and 65535.");
+        if let Some(ssh) = &self.ssh {
+            ssh_host(&self.host)
+                .map_err(|error| error.context("Database host for SSH forwarding"))?;
+            ssh_host(&ssh.host).map_err(|error| error.context("SSH host"))?;
+            ensure!(ssh.port > 0, "Enter an SSH port between 1 and 65535.");
+            let user = ssh.user.trim();
+            ensure!(
+                !user.is_empty()
+                    && user
+                        .bytes()
+                        .all(|byte| { byte.is_ascii_alphanumeric() || b"._-@".contains(&byte) }),
+                "Enter a valid SSH user."
+            );
+            ensure!(
+                !ssh.identity_file.contains(['\0', '\n', '\r']),
+                "Enter a valid SSH identity file path."
+            );
+        }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshTunnel {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    #[serde(default)]
+    pub identity_file: String,
+}
+
+impl Default for SshTunnel {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 22,
+            user: String::new(),
+            identity_file: String::new(),
+        }
+    }
+}
+
+pub(crate) fn ssh_host(value: &str) -> Result<url::Host> {
+    let value = value.trim();
+    if let Ok(ip) = value.parse::<std::net::Ipv6Addr>() {
+        return Ok(url::Host::Ipv6(ip));
+    }
+    let host = url::Host::parse(value)?;
+    if let url::Host::Domain(domain) = &host {
+        ensure!(
+            !domain.starts_with('-')
+                && domain
+                    .bytes()
+                    .all(|byte| { byte.is_ascii_alphanumeric() || b"._-".contains(&byte) }),
+            "Enter a hostname or IP address."
+        );
+    }
+    Ok(host)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

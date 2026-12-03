@@ -22,6 +22,7 @@ config and state directory when exercising deletes or clearing history.
 
 - [ ] Open a pre-upgrade MySQL profile and verify its saved credentials and schema.
 - [ ] Add PostgreSQL on `127.0.0.1:5433` and SQLite using an existing temporary database file. Test, save, reopen, and browse both profiles. Run a script, cancel a long query, run another query, page through results, and apply an edit through the inspector.
+- [ ] Connect to a network database through a trusted OpenSSH jump host with database TLS verification enabled. Verify **Test connection**, run and cancel a query, apply an edit, and disconnect. Repeat with an untrusted SSH host key and a database hostname that differs from its certificate.
 - [ ] Save both MySQL and MariaDB fixture profiles. Test a bad password and a valid password.
   Restart Dolphin and connect with both stored passwords.
 - [ ] Set a red color tag on one profile. Open editor and inspector tabs on

@@ -37,6 +37,12 @@ then schedules another repaint if work remains. The application runtime is
 Tokio's multi-thread runtime. Each open profile has a serial session task.
 Different profiles can execute concurrently.
 
+A network session can own an OpenSSH subprocess with a local TCP forward bound
+to loopback. The database drivers route the main, edit, and cancellation
+connections to that endpoint while retaining the configured database hostname for
+TLS verification. Dolphin keeps the loopback socket bound for the session and forwards traffic through a private OpenSSH socket.
+Connection tests use the same path and release the subprocess when they finish.
+
 ## Queries and edits
 
 Editor scripts are split on the session worker. Safe-updates review holds the

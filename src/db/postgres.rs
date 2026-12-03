@@ -15,6 +15,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::storage::{Engine, Profile, SslMode};
 
 use super::inspector::{IndexPart, Trigger};
+use super::ssh::{Tunnel, hostname};
 use super::*;
 
 pub struct PostgreSql {
@@ -24,6 +25,7 @@ pub struct PostgreSql {
     tls: MakeRustlsConnect,
     timeout: u32,
     canceled: Arc<AtomicBool>,
+    tunnel: Option<Tunnel>,
 }
 
 impl Drop for PostgreSql {
@@ -323,6 +325,7 @@ impl PostgreSql {
             tls,
             timeout,
             canceled: Arc::default(),
+            tunnel: None,
         })
     }
 
@@ -388,10 +391,14 @@ impl DbBackend for PostgreSql {
 
     async fn connect(profile: &Profile, password: &str) -> Result<Self, ConnectError> {
         profile.validate()?;
+        let host = if profile.ssh.is_some() {
+            hostname(crate::storage::ssh_host(&profile.host)?)
+        } else {
+            profile.host.clone()
+        };
         let mut config = Config::new();
         config
-            .host(&profile.host)
-            .port(profile.port)
+            .host(&host)
             .user(&profile.user)
             .dbname(&profile.database)
             .password(password)
@@ -420,8 +427,17 @@ impl DbBackend for PostgreSql {
         .map_err(anyhow::Error::from)?
         .with_root_certificates(roots)
         .with_no_client_auth();
+        let tunnel = Tunnel::start(profile).await?;
+        if let Some(tunnel) = &tunnel {
+            config
+                .hostaddr(std::net::Ipv4Addr::LOCALHOST.into())
+                .port(tunnel.port);
+        } else {
+            config.port(profile.port);
+        }
         let mut connection =
             Self::open(config, MakeRustlsConnect::new(tls), profile.timeout_seconds).await?;
+        connection.tunnel = tunnel;
         if !profile.schema.is_empty() {
             connection.use_schema(&profile.schema).await?;
         }
@@ -433,6 +449,11 @@ impl DbBackend for PostgreSql {
     }
 
     async fn ping(&mut self) -> Result<(), ConnectError> {
+        if let Some(tunnel) = &mut self.tunnel {
+            tunnel
+                .check()
+                .map_err(|error| ConnectError::Disconnected(error.to_string()))?;
+        }
         tokio::time::timeout(
             Duration::from_secs(self.timeout.into()),
             self.client.simple_query("SELECT 1"),

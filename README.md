@@ -43,6 +43,14 @@ Profiles live in `~/.config/dolphin/connections.toml` (or `$XDG_CONFIG_HOME/dolp
 
 The default SSL mode, `PREFERRED`, uses TLS when the server supports it. MySQL and MariaDB offer additional TLS modes including `REQUIRED` and `VERIFY_IDENTITY`. PostgreSQL verifies the certificate and hostname whenever it uses TLS. Select `VERIFY_IDENTITY` to require TLS or `DISABLED` for a local development server without TLS.
 
+### SSH tunnels
+
+For MySQL, MariaDB, or PostgreSQL, turn on **Connect through a jump host** in the connection form. Keep **Host** and **Port** set to the database address as seen by the jump host. Enter the jump host, SSH port, and SSH user separately. Leave **SSH identity file** blank to use your SSH agent or default keys. Load a passphrase-protected key into your agent before connecting.
+
+Dolphin uses the installed OpenSSH client. The jump host must already be trusted in OpenSSH's known-hosts files. Set up trust with OpenSSH after verifying the host fingerprint. Enter the actual SSH hostname in Dolphin. The connection form supplies the SSH settings directly. Database TLS still verifies the configured database hostname when identity verification is enabled.
+
+**Test connection** opens a temporary tunnel. A connected session uses one tunnel for queries, edits, and query cancellation, and closes it on disconnect.
+
 ## Sessions
 
 Double-click a saved connection name or choose **Connect**. Each connected

@@ -28,7 +28,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 sqlformat = { version = "0.5.0", default-features = false }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = "0.14.0"
 toml = "1"
@@ -45,7 +45,7 @@ maintainer = "Dolphin contributors <noreply@github.com>"
 section = "devel"
 priority = "optional"
 depends = "$auto, ca-certificates, libegl1, libgl1, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2"
-recommends = "gnome-keyring, xdg-desktop-portal | zenity"
+recommends = "gnome-keyring, xdg-desktop-portal | zenity, openssh-client"
 assets = [
     ["target/release/dolphin", "usr/bin/dolphin-sql", "755"],
     ["packaging/io.github.CiaranMccarthy1.Dolphin.desktop", "usr/share/applications/", "644"],

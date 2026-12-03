@@ -15,6 +15,8 @@ use url::{Host, Url};
 
 use crate::storage::{Profile, SslMode};
 
+use super::ssh::Tunnel;
+
 use super::{
     CancelOutcome, Catalog, Cell, Column, DataPage, DbBackend, EditPlan, Inspection, PageLimit,
     PageRequest, QueryEvent, Table, TableColumn, quote_identifier,
@@ -24,6 +26,7 @@ pub struct MySql {
     conn: Conn,
     timeout_seconds: u32,
     marker: String,
+    tunnel: Option<Tunnel>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -79,7 +82,13 @@ impl DbBackend for MySql {
 
     async fn connect(profile: &Profile, password: &str) -> Result<Self, ConnectError> {
         let timeout_seconds = profile.timeout_seconds;
-        let options = Self::options(profile, password)?;
+        let mut options = Self::options(profile, password)?;
+        let tunnel = Tunnel::start(profile).await?;
+        if let Some(tunnel) = &tunnel {
+            options = options
+                .tcp_port(tunnel.port)
+                .resolved_ips(Some(vec![std::net::Ipv4Addr::LOCALHOST.into()]));
+        }
         let conn = with_timeout(timeout_seconds, async {
             match Conn::new(options.clone()).await {
                 Err(mysql_async::Error::Driver(DriverError::NoClientSslFlagFromServer))
@@ -95,6 +104,7 @@ impl DbBackend for MySql {
             conn,
             timeout_seconds,
             marker: format!("/* dolphin:{} */", uuid::Uuid::new_v4()),
+            tunnel,
         })
     }
 
@@ -103,6 +113,11 @@ impl DbBackend for MySql {
     }
 
     async fn ping(&mut self) -> Result<(), ConnectError> {
+        if let Some(tunnel) = &mut self.tunnel {
+            tunnel
+                .check()
+                .map_err(|error| ConnectError::Disconnected(error.to_string()))?;
+        }
         with_timeout(self.timeout_seconds, self.conn.ping()).await
     }
 

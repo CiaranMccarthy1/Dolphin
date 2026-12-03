@@ -7,6 +7,7 @@ pub(crate) mod lex;
 mod mysql;
 mod postgres;
 mod sqlite;
+mod ssh;
 
 use std::future::Future;
 use std::time::Duration;
