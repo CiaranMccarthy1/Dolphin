@@ -67,6 +67,41 @@ fn collect<T>(
     rows.collect()
 }
 
+fn foreign_keys(
+    conn: &Connection,
+    schema: &str,
+    table: Option<&str>,
+    limit: i64,
+) -> rusqlite::Result<SchemaForeignKeys> {
+    let mut keys = conn.prepare(
+        "SELECT src.name, f.id, f.[from], f.[table], coalesce(f.[to], pk.name), f.on_update, f.on_delete
+         FROM pragma_table_list src
+         JOIN pragma_foreign_key_list(src.name, src.schema) f
+         LEFT JOIN pragma_table_xinfo(f.[table], src.schema) pk
+           ON f.[to] IS NULL AND pk.pk = f.seq + 1
+         WHERE src.schema = ?1 AND src.type = 'table' AND (?2 IS NULL OR src.name = ?2)
+         ORDER BY src.name, f.id, f.seq LIMIT ?3",
+    )?;
+    collect(
+        keys.query_map(rusqlite::params![schema, table, limit], |row| {
+            Ok((
+                row.get(0)?,
+                ForeignKey {
+                    name: format!("Foreign key {}", row.get::<_, i64>(1)?),
+                    column: row.get(2)?,
+                    target: Table {
+                        schema: schema.into(),
+                        name: row.get(3)?,
+                    },
+                    target_column: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    on_update: row.get(5)?,
+                    on_delete: row.get(6)?,
+                },
+            ))
+        })?,
+    )
+}
+
 fn inspection(conn: &Connection, table: &Table) -> rusqlite::Result<Inspection> {
     let schema = Engine::Sqlite.quote(&table.schema);
     let mut ddl = conn.prepare(&format!(
@@ -137,20 +172,10 @@ fn inspection(conn: &Connection, table: &Table) -> rusqlite::Result<Inspection> 
             kind: "rowid".into(),
         });
     }
-    let mut keys = conn.prepare("SELECT id, [from], [table], [to], on_update, on_delete FROM pragma_foreign_key_list(?1, ?2) ORDER BY id, seq")?;
-    let foreign_keys = collect(keys.query_map([&table.name, &table.schema], |row| {
-        Ok(ForeignKey {
-            name: format!("Foreign key {}", row.get::<_, i64>(0)?),
-            column: row.get(1)?,
-            target: Table {
-                schema: table.schema.clone(),
-                name: row.get(2)?,
-            },
-            target_column: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-            on_update: row.get(4)?,
-            on_delete: row.get(5)?,
-        })
-    })?)?;
+    let foreign_keys = foreign_keys(conn, &table.schema, Some(&table.name), -1)?
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect();
     let mut triggers = conn.prepare(&format!("SELECT name, sql FROM {schema}.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 ORDER BY name"))?;
     let triggers = collect(triggers.query_map([&table.name], |row| {
         Ok(Trigger {
@@ -332,6 +357,17 @@ impl DbBackend for Sqlite {
 
     async fn columns(&mut self, table: &Table) -> Result<Vec<TableColumn>, ConnectError> {
         Ok(table_columns(self.inspect(table).await?))
+    }
+
+    async fn schema_foreign_keys(
+        &mut self,
+        schema: &str,
+    ) -> Result<SchemaForeignKeys, ConnectError> {
+        let schema = schema.to_owned();
+        self.call(move |conn| {
+            foreign_keys(conn, &schema, None, DIAGRAM_KEYS_LIMIT as i64 + 1).map_err(error)
+        })
+        .await
     }
 
     async fn inspect(&mut self, table: &Table) -> Result<Inspection, ConnectError> {

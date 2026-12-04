@@ -25,6 +25,9 @@ pub use mysql::{ConnectError, MySql};
 pub use postgres::PostgreSql;
 pub use sqlite::Sqlite;
 
+pub type SchemaForeignKeys = Vec<(String, ForeignKey)>;
+pub(crate) const DIAGRAM_KEYS_LIMIT: usize = 2000;
+
 pub trait DbBackend: Sized + Send {
     type ConnectionError: std::error::Error + Send + Sync + 'static;
 
@@ -63,6 +66,12 @@ pub trait DbBackend: Sized + Send {
         &mut self,
         table: &Table,
     ) -> impl Future<Output = Result<Vec<TableColumn>, Self::ConnectionError>> + Send;
+
+    /// One row per foreign-key column, ordered by source table, constraint, and column position.
+    fn schema_foreign_keys(
+        &mut self,
+        schema: &str,
+    ) -> impl Future<Output = Result<SchemaForeignKeys, Self::ConnectionError>> + Send;
 
     fn inspect(
         &mut self,

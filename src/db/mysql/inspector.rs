@@ -29,7 +29,7 @@ pub(super) const ENGINE: &str = "
     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
       AND BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?";
 const FOREIGN_KEYS: &str = "
-    SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA,
+    SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA,
            k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME,
            r.UPDATE_RULE, r.DELETE_RULE
     FROM information_schema.KEY_COLUMN_USAGE k
@@ -37,10 +37,10 @@ const FOREIGN_KEYS: &str = "
       ON BINARY r.CONSTRAINT_SCHEMA = BINARY k.CONSTRAINT_SCHEMA
      AND BINARY r.CONSTRAINT_NAME = BINARY k.CONSTRAINT_NAME
      AND BINARY r.TABLE_NAME = BINARY k.TABLE_NAME
-    WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ?
-      AND BINARY k.TABLE_SCHEMA = BINARY ? AND BINARY k.TABLE_NAME = BINARY ?
+    WHERE k.TABLE_SCHEMA = ? AND BINARY k.TABLE_SCHEMA = BINARY ?
+      AND (? IS NULL OR BINARY k.TABLE_NAME = BINARY ?)
       AND k.REFERENCED_TABLE_NAME IS NOT NULL
-    ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION LIMIT 4097";
+    ORDER BY BINARY k.TABLE_NAME, BINARY k.CONSTRAINT_NAME, k.ORDINAL_POSITION LIMIT ?";
 
 const TRIGGERS: &str = "
     SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT
@@ -50,33 +50,53 @@ const TRIGGERS: &str = "
     ORDER BY EVENT_MANIPULATION, ACTION_TIMING, ACTION_ORDER LIMIT 4097";
 
 impl MySql {
+    pub(super) async fn load_foreign_keys(
+        &mut self,
+        schema: &str,
+        table: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::db::SchemaForeignKeys, ConnectError> {
+        with_timeout(
+            self.timeout_seconds,
+            self.conn.exec_map(
+                FOREIGN_KEYS,
+                (schema, schema, table, table, limit),
+                |(source, name, column, schema, target, target_column, on_update, on_delete)| {
+                    (
+                        source,
+                        ForeignKey {
+                            name,
+                            column,
+                            target: Table {
+                                schema,
+                                name: target,
+                            },
+                            target_column,
+                            on_update,
+                            on_delete,
+                        },
+                    )
+                },
+            ),
+        )
+        .await
+    }
+
     pub(super) async fn inspect_table(
         &mut self,
         table: &Table,
     ) -> Result<Inspection, ConnectError> {
-        let conn = &mut self.conn;
         let params = (&table.schema, &table.name, &table.schema, &table.name);
         let timeout = self.timeout_seconds;
-        let (engine, columns, indexes) = with_timeout(timeout, table_layout(conn, table)).await?;
-        let foreign_keys = with_timeout(
-            timeout,
-            conn.exec_map(
-                FOREIGN_KEYS,
-                params,
-                |(name, column, schema, target, target_column, on_update, on_delete)| ForeignKey {
-                    name,
-                    column,
-                    target: Table {
-                        schema,
-                        name: target,
-                    },
-                    target_column,
-                    on_update,
-                    on_delete,
-                },
-            ),
-        )
-        .await?;
+        let (engine, columns, indexes) =
+            with_timeout(timeout, table_layout(&mut self.conn, table)).await?;
+        let foreign_keys: Vec<_> = self
+            .load_foreign_keys(&table.schema, Some(&table.name), 4097)
+            .await?
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        let conn = &mut self.conn;
         let triggers = with_timeout(
             timeout,
             conn.exec_map(TRIGGERS, params, |(name, timing, event, body)| Trigger {

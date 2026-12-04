@@ -81,6 +81,7 @@ impl Dolphin {
     }
 
     pub(super) fn open_workspace(&mut self, profile: Uuid) {
+        self.diagram = None;
         self.welcome = false;
         self.app.active_inspector = None;
         self.app.selected = Some(profile);

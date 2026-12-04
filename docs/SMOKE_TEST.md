@@ -31,6 +31,9 @@ config and state directory when exercising deletes or clearing history.
 - [ ] Browse and filter schemas, expand `employees`, and inspect the columns,
   indexes, foreign keys, DDL, triggers, and data. Follow a foreign-key link
   and copy the DDL.
+- [ ] Open **ER diagram** from a schema in the browser. Pan, zoom, fit, and
+  open a table in the inspector. Hover a composite edge and check the ordered
+  column pairs. Refresh the diagram after changing a foreign key.
 - [ ] Run a statement and a multi-statement script in separate SQL tabs.
   Check the result tabs, Messages, last query time, and row count. Run
   `SELECT SLEEP(30)`, cancel it, and verify another session still responds.

@@ -2,7 +2,7 @@
 
 Potential additions after the MySQL and MariaDB MVP:
 
-- ER diagrams for exploring foreign-key relationships
+- [x] ER diagrams for exploring foreign-key relationships
 - [x] SSH tunnels for private servers
 - [x] PostgreSQL and SQLite backends
 - Schema comparison and diff

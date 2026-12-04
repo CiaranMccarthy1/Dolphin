@@ -12,6 +12,7 @@ pub(super) struct BrowserView {
 pub(super) enum Action {
     Load(Load),
     Inspect(Table, bool),
+    Diagram(String),
 }
 
 enum Row<'a> {
@@ -139,7 +140,26 @@ impl BrowserView {
                     egui::vec2(ui.available_width(), height),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| match row {
-                        Row::Schema(schema) => toggle(ui, tree.with(schema), schema, filtering),
+                        Row::Schema(schema) => {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("ER diagram")
+                                        .on_hover_text("Explore foreign keys")
+                                        .clicked()
+                                    {
+                                        action = Some(Action::Diagram((*schema).to_owned()));
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            toggle(ui, tree.with(schema), schema, filtering);
+                                        },
+                                    );
+                                },
+                            );
+                        }
                         Row::Group(schema, kind) => {
                             ui.add_space(12.0);
                             toggle(ui, tree.with((schema, kind)), group_name(*kind), filtering);

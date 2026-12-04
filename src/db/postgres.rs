@@ -132,6 +132,39 @@ fn cell(ty: &str, value: Option<&str>) -> Cell {
     }
 }
 
+async fn foreign_keys(
+    client: &impl GenericClient,
+    schema: &str,
+    oid: Option<u32>,
+    limit: i64,
+) -> Result<SchemaForeignKeys, ConnectError> {
+    let action = |code: &str| {
+        match code {
+            "r" => "RESTRICT",
+            "c" => "CASCADE",
+            "n" => "SET NULL",
+            "d" => "SET DEFAULT",
+            _ => "NO ACTION",
+        }
+        .to_owned()
+    };
+    Ok(client.query(
+        "SELECT src.relname, k.conname, a.attname, n.nspname, c.relname, b.attname, k.confupdtype::text, k.confdeltype::text
+         FROM pg_constraint k
+         JOIN pg_class src ON src.oid=k.conrelid JOIN pg_namespace ns ON ns.oid=src.relnamespace
+         JOIN pg_class c ON c.oid=k.confrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+         CROSS JOIN LATERAL unnest(k.conkey,k.confkey) WITH ORDINALITY AS p(src,dst,position)
+         JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=p.src
+         JOIN pg_attribute b ON b.attrelid=k.confrelid AND b.attnum=p.dst
+         WHERE ns.nspname=$1 AND ($2::oid IS NULL OR k.conrelid=$2) AND k.contype='f'
+           AND ($2 IS NOT NULL OR has_table_privilege(k.conrelid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))
+         ORDER BY src.relname,k.conname,p.position LIMIT $3", &[&schema, &oid, &limit],
+    ).await.map_err(error)?.into_iter().map(|row| (row.get(0), ForeignKey {
+        name: row.get(1), column: row.get(2), target: Table { schema: row.get(3), name: row.get(4) },
+        target_column: row.get(5), on_update: action(row.get(6)), on_delete: action(row.get(7)),
+    })).collect())
+}
+
 async fn inspect(client: &impl GenericClient, table: &Table) -> Result<Inspection, ConnectError> {
     let relation = client
         .query_one(
@@ -197,27 +230,11 @@ async fn inspect(client: &impl GenericClient, table: &Table) -> Result<Inspectio
         name: row.get(0), unique: row.get(1), position: row.get::<_, i64>(2) as u64,
         column: row.get(3), prefix: None, direction: None, kind: row.get(4),
     }).collect();
-    let action = |code: &str| {
-        match code {
-            "r" => "RESTRICT",
-            "c" => "CASCADE",
-            "n" => "SET NULL",
-            "d" => "SET DEFAULT",
-            _ => "NO ACTION",
-        }
-        .to_owned()
-    };
-    let foreign_keys = client.query(
-        "SELECT k.conname, a.attname, n.nspname, c.relname, b.attname, k.confupdtype::text, k.confdeltype::text
-         FROM pg_constraint k JOIN pg_class c ON c.oid=k.confrelid JOIN pg_namespace n ON n.oid=c.relnamespace
-         CROSS JOIN LATERAL unnest(k.conkey,k.confkey) WITH ORDINALITY AS p(src,dst,position)
-         JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=p.src
-         JOIN pg_attribute b ON b.attrelid=k.confrelid AND b.attnum=p.dst
-         WHERE k.conrelid=$1 AND k.contype='f' ORDER BY k.conname,p.position", &[&oid],
-    ).await.map_err(error)?.into_iter().map(|row| ForeignKey {
-        name: row.get(0), column: row.get(1), target: Table { schema: row.get(2), name: row.get(3) },
-        target_column: row.get(4), on_update: action(row.get(5)), on_delete: action(row.get(6)),
-    }).collect();
+    let foreign_keys = foreign_keys(client, &table.schema, Some(oid), i64::MAX)
+        .await?
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect();
     let triggers = client.query(
         "SELECT tgname, pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgrelid=$1 AND NOT tgisinternal ORDER BY tgname",
         &[&oid],
@@ -534,6 +551,13 @@ impl DbBackend for PostgreSql {
 
     async fn columns(&mut self, table: &Table) -> Result<Vec<TableColumn>, ConnectError> {
         Ok(table_columns(self.inspect(table).await?))
+    }
+
+    async fn schema_foreign_keys(
+        &mut self,
+        schema: &str,
+    ) -> Result<SchemaForeignKeys, ConnectError> {
+        foreign_keys(&self.client, schema, None, DIAGRAM_KEYS_LIMIT as i64 + 1).await
     }
 
     async fn inspect(&mut self, table: &Table) -> Result<Inspection, ConnectError> {

@@ -2,6 +2,7 @@
 
 mod browser;
 mod connections;
+mod diagram;
 mod editor;
 mod edits;
 mod inspector;
@@ -28,6 +29,7 @@ pub struct Dolphin {
     grid_frame: results::GridFrame,
     grid_scroll: Option<(usize, Instant)>,
     browser: browser::BrowserView,
+    diagram: Option<diagram::View>,
     editor_view: editor::EditorView,
     ddl_layout: editor::layout::Layout,
     edit_dialog: Option<edits::Dialog>,
@@ -50,6 +52,7 @@ impl Dolphin {
             grid_frame: results::GridFrame::default(),
             grid_scroll: None,
             browser: browser::BrowserView::default(),
+            diagram: None,
             editor_view: editor::EditorView::default(),
             ddl_layout: editor::layout::Layout::default(),
             edit_dialog: None,
@@ -125,6 +128,7 @@ impl eframe::App for Dolphin {
                     )
                     .clicked()
                 {
+                    self.diagram = None;
                     self.welcome = true;
                     self.app.selected = None;
                 }
@@ -136,6 +140,7 @@ impl eframe::App for Dolphin {
                     self.dialog = Some(Dialog::edit("New connection", Profile::default()));
                 }
                 if ui.button("SQL editor").clicked() {
+                    self.diagram = None;
                     self.welcome = false;
                     self.app.active_inspector = None;
                     if let Some(id) = self.app.editor.active {
@@ -174,7 +179,13 @@ impl eframe::App for Dolphin {
                 if let Some((id, request)) = load {
                     match request {
                         browser::Action::Load(request) => self.app.load_metadata(id, request),
+                        browser::Action::Diagram(schema) => {
+                            self.welcome = false;
+                            self.app.active_inspector = None;
+                            self.diagram = Some(diagram::View::new(id, schema));
+                        }
                         browser::Action::Inspect(table, rows) => {
+                            self.diagram = None;
                             self.welcome = false;
                             self.app.open_inspector(id, table, rows);
                         }
@@ -184,6 +195,10 @@ impl eframe::App for Dolphin {
         egui::CentralPanel::default().show(ui, |ui| {
             if self.dialog.is_none() {
                 show_notice(ui, self.app.notice.as_ref());
+            }
+            if self.diagram.is_some() {
+                self.diagram_panel(ui);
+                return;
             }
             if !self.welcome {
                 self.inspector_tabs(ui);

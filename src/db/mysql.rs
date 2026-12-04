@@ -147,6 +147,14 @@ impl DbBackend for MySql {
         self.load_columns(table).await
     }
 
+    async fn schema_foreign_keys(
+        &mut self,
+        schema: &str,
+    ) -> Result<super::SchemaForeignKeys, ConnectError> {
+        self.load_foreign_keys(schema, None, super::DIAGRAM_KEYS_LIMIT + 1)
+            .await
+    }
+
     async fn inspect(&mut self, table: &Table) -> Result<Inspection, ConnectError> {
         self.inspect_table(table).await
     }

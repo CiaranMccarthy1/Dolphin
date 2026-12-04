@@ -104,6 +104,18 @@ Set `RUST_LOG=dolphin::catalog=debug` to see catalog and column fetches. The
 Compose seed includes a view, routine, trigger, and disabled event for testing
 the browser. Existing fixture volumes retain their original seed.
 
+### ER diagrams
+
+Choose **ER diagram** beside a schema in the browser. Drag the canvas to pan,
+scroll to zoom, or use **Fit** to see the whole schema. Click a table to open
+its inspector. Arrows point from the referencing table to the referenced table.
+Each edge represents one foreign-key constraint. Hover its label to see the
+column pairs, including each pair in a composite key. References outside the
+schema show their qualified names. Use **Reload** to pick up external schema changes.
+
+Diagrams support up to 256 tables, including referenced tables, and 2,000
+foreign-key column pairs.
+
 ## SQL editor
 
 Open a connection or choose **SQL editor** in the sidebar. Use **+ Tab** to open

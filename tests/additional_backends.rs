@@ -127,6 +127,31 @@ async fn check_workflow(
     );
 }
 
+async fn check_schema_foreign_keys(
+    connection: &mut impl DbBackend<ConnectionError = ConnectError>,
+    schema: &str,
+) {
+    exec(
+        connection,
+        "CREATE TABLE er_check_parent (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a,b))",
+    )
+    .await;
+    exec(connection, "CREATE TABLE er_check_child (c INT, d INT, CONSTRAINT er_check_pair FOREIGN KEY(c,d) REFERENCES er_check_parent(a,b))").await;
+    let keys = connection.schema_foreign_keys(schema).await.unwrap();
+    let pairs: Vec<_> = keys
+        .iter()
+        .filter(|(table, _)| table == "er_check_child")
+        .map(|(_, key)| {
+            assert_eq!(key.target.schema, schema);
+            assert_eq!(key.target.name, "er_check_parent");
+            (key.column.as_str(), key.target_column.as_str())
+        })
+        .collect();
+    assert_eq!(pairs, [("c", "a"), ("d", "b")]);
+    exec(connection, "DROP TABLE er_check_child").await;
+    exec(connection, "DROP TABLE er_check_parent").await;
+}
+
 async fn check_cancel(connection: &mut impl DbBackend<ConnectionError = ConnectError>, sql: &str) {
     let cancel = connection.cancel(sql);
     {
@@ -156,6 +181,16 @@ async fn sqlite_connection_edits_paging_and_cancel() {
     profile.database = file.path().to_str().unwrap().into();
     let mut connection = Sqlite::connect(&profile, "").await.unwrap();
     check_workflow(&mut connection, "main", "BLOB").await;
+    check_schema_foreign_keys(&mut connection, "main").await;
+    exec(
+        &mut connection,
+        "CREATE TABLE er_self (id INTEGER PRIMARY KEY, parent REFERENCES er_self)",
+    )
+    .await;
+    let keys = connection.schema_foreign_keys("main").await.unwrap();
+    let (_, key) = keys.iter().find(|(source, _)| source == "er_self").unwrap();
+    assert_eq!(key.target.name, "er_self");
+    assert_eq!(key.target_column, "id");
     check_cancel(
         &mut connection,
         "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n) SELECT max(i) FROM n",
@@ -224,26 +259,28 @@ async fn postgres_connection_edits_paging_and_cancel() {
     exec(&mut connection, &format!("CREATE SCHEMA {schema}")).await;
     connection.use_schema(&schema).await.unwrap();
     check_workflow(&mut connection, &schema, "BYTEA").await;
+    check_schema_foreign_keys(&mut connection, &schema).await;
     check_cancel(&mut connection, "SELECT pg_sleep(30)").await;
     exec(&mut connection, &format!("DROP SCHEMA {schema} CASCADE")).await;
     connection.disconnect().await.unwrap();
 }
 
 #[tokio::test]
-#[ignore = "requires an SSH and MySQL or MariaDB fixture"]
-async fn mysql_ssh_connection_edits_paging_and_cancel() {
-    let (Some(ssh), Ok(port)) = (ssh_fixture(), std::env::var("DOLPHIN_SSH_TEST_MYSQL_PORT"))
+#[ignore = "requires a MySQL or MariaDB fixture"]
+async fn mysql_connection_edits_paging_and_cancel() {
+    let Ok(port) = std::env::var("DOLPHIN_MYSQL_TEST_PORT")
+        .or_else(|_| std::env::var("DOLPHIN_SSH_TEST_MYSQL_PORT"))
     else {
-        eprintln!("Set the SSH fixture and DOLPHIN_SSH_TEST_MYSQL_PORT to run this test.");
+        eprintln!("Set DOLPHIN_MYSQL_TEST_PORT to run this test.");
         return;
     };
     let mut profile = Profile::default();
-    profile.name = "MySQL SSH fixture".into();
+    profile.name = "MySQL fixture".into();
     profile.host = "localhost".into();
     profile.port = port.parse().unwrap();
     profile.user = "dolphin".into();
     profile.schema = "dolphin".into();
-    profile.ssh = Some(ssh);
+    profile.ssh = ssh_fixture();
     profile.ssl_mode = SslMode::VerifyIdentity;
     MySql::test_connection(&profile, "dolphin").await.unwrap();
     let mut connection = MySql::connect(&profile, "dolphin").await.unwrap();
@@ -253,6 +290,7 @@ async fn mysql_ssh_connection_edits_paging_and_cancel() {
     )
     .await;
     check_workflow(&mut connection, &profile.schema, "BLOB").await;
+    check_schema_foreign_keys(&mut connection, &profile.schema).await;
     check_cancel(&mut connection, "SELECT SLEEP(30)").await;
     exec(&mut connection, r#"DROP TABLE "odd"" table""#).await;
     connection.disconnect().await.unwrap();
